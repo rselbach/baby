@@ -15,8 +15,30 @@ private struct PackagedRelease: Sendable {
   let zip: Data
 }
 
+private func runProcess(_ executable: String, _ arguments: [String]) async throws -> (
+  status: Int32, pid: Int32
+) {
+  let process = Process()
+  process.executableURL = URL(filePath: executable)
+  process.arguments = arguments
+  process.standardOutput = FileHandle.nullDevice
+  process.standardError = FileHandle.nullDevice
+  return try await withCheckedThrowingContinuation { continuation in
+    process.terminationHandler = { finished in
+      continuation.resume(returning: (finished.terminationStatus, finished.processIdentifier))
+    }
+    do {
+      try process.run()
+    } catch {
+      process.terminationHandler = nil
+      continuation.resume(throwing: error)
+    }
+  }
+}
+
+@concurrent
 private func buildAppBundle(at app: URL, version: String, build: Int, minimumOS: String = "14.0")
-  throws
+  async throws
 {
   let macOS = app.appending(components: "Contents", "MacOS")
   try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
@@ -33,33 +55,27 @@ private func buildAppBundle(at app: URL, version: String, build: Int, minimumOS:
   let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
   try data.write(to: app.appending(components: "Contents", "Info.plist"))
 
-  let sign = Process()
-  sign.executableURL = URL(filePath: "/usr/bin/codesign")
-  sign.arguments = [
-    "--force", "--sign", "-", "--identifier", UpdateConfig.bundleIdentifier,
-    "--timestamp=none", app.path,
-  ]
-  sign.standardOutput = FileHandle.nullDevice
-  sign.standardError = FileHandle.nullDevice
-  try sign.run()
-  sign.waitUntilExit()
-  #expect(sign.terminationStatus == 0)
+  let result = try await runProcess(
+    "/usr/bin/codesign",
+    [
+      "--force", "--sign", "-", "--identifier", UpdateConfig.bundleIdentifier,
+      "--timestamp=none", app.path,
+    ])
+  #expect(result.status == 0)
 }
 
+@concurrent
 private func packageRelease(
   in scratch: URL, version: String, build: Int, minimumOS: String = "14.0"
-) throws -> PackagedRelease {
+) async throws -> PackagedRelease {
   let work = scratch.appending(path: "pkg-\(build)-\(UUID().uuidString)")
   let app = work.appending(path: "Baby.app", directoryHint: .isDirectory)
-  try buildAppBundle(at: app, version: version, build: build, minimumOS: minimumOS)
+  try await buildAppBundle(at: app, version: version, build: build, minimumOS: minimumOS)
   let zipURL = work.appending(path: "Baby-\(version)-macos-arm64.zip")
 
-  let ditto = Process()
-  ditto.executableURL = URL(filePath: "/usr/bin/ditto")
-  ditto.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", app.path, zipURL.path]
-  try ditto.run()
-  ditto.waitUntilExit()
-  #expect(ditto.terminationStatus == 0)
+  let result = try await runProcess(
+    "/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", app.path, zipURL.path])
+  #expect(result.status == 0)
 
   let zipData = try Data(contentsOf: zipURL)
   let digest = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
@@ -93,8 +109,8 @@ private func installedBuild(at app: URL) -> String? {
   defer { defaults.removePersistentDomain(forName: suite) }
 
   let app = root.appending(path: "Baby.app", directoryHint: .isDirectory)
-  try buildAppBundle(at: app, version: "1.0.0", build: 5)
-  let current = try packageRelease(in: root, version: "1.0.0", build: 5)
+  try await buildAppBundle(at: app, version: "1.0.0", build: 5)
+  let current = try await packageRelease(in: root, version: "1.0.0", build: 5)
 
   let calls = OSAllocatedUnfairLock(initialState: 0)
   let shouldFail = OSAllocatedUnfairLock(initialState: true)
@@ -163,8 +179,8 @@ private func installedBuild(at app: URL) -> String? {
   defer { defaults.removePersistentDomain(forName: suite) }
 
   let app = root.appending(path: "Baby.app", directoryHint: .isDirectory)
-  try buildAppBundle(at: app, version: "1.0.0", build: 5)
-  let current = try packageRelease(in: root, version: "1.0.0", build: 5)
+  try await buildAppBundle(at: app, version: "1.0.0", build: 5)
+  let current = try await packageRelease(in: root, version: "1.0.0", build: 5)
 
   let calls = OSAllocatedUnfairLock(initialState: 0)
   let token = "updater-start-due-\(UUID().uuidString)"
@@ -213,9 +229,9 @@ private func installedBuild(at app: URL) -> String? {
   defer { defaults.removePersistentDomain(forName: suite) }
 
   let app = root.appending(path: "Baby.app", directoryHint: .isDirectory)
-  try buildAppBundle(at: app, version: "1.2.0", build: 10)
-  let build10 = try packageRelease(in: root, version: "1.2.0", build: 10)
-  let build9 = try packageRelease(in: root, version: "1.1.0", build: 9)
+  try await buildAppBundle(at: app, version: "1.2.0", build: 10)
+  let build10 = try await packageRelease(in: root, version: "1.2.0", build: 10)
+  let build9 = try await packageRelease(in: root, version: "1.1.0", build: 9)
 
   let servedFeed = OSAllocatedUnfairLock(initialState: build9.feed)
   let token = "updater-rollback-\(UUID().uuidString)"
@@ -265,15 +281,15 @@ func preservesStagedUpdateWhenNewerReleaseCannotBeInstalled(launchArguments: [St
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { Installer.remove(root) }
 
-  let v11 = try packageRelease(in: root, version: "1.1.0", build: 2, minimumOS: "14.0")
-  let v20NewerOS = try packageRelease(in: root, version: "2.0.0", build: 3, minimumOS: "15.0")
-  let v12BrokenZip = try packageRelease(in: root, version: "1.2.0", build: 4, minimumOS: "14.0")
+  let v11 = try await packageRelease(in: root, version: "1.1.0", build: 2, minimumOS: "14.0")
+  let v20NewerOS = try await packageRelease(in: root, version: "2.0.0", build: 3, minimumOS: "15.0")
+  let v12BrokenZip = try await packageRelease(in: root, version: "1.2.0", build: 4, minimumOS: "14.0")
 
   // Case 1: newer feed requires macOS 15 -> keeps and installs staged v1.1 (build 2)
   do {
     let dir = root.appending(path: "case-os", directoryHint: .isDirectory)
     let app = dir.appending(path: "Baby.app", directoryHint: .isDirectory)
-    try buildAppBundle(at: app, version: "1.0.0", build: 1)
+    try await buildAppBundle(at: app, version: "1.0.0", build: 1)
     let suite = "baby.tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -306,7 +322,7 @@ func preservesStagedUpdateWhenNewerReleaseCannotBeInstalled(launchArguments: [St
   do {
     let dir = root.appending(path: "case-dl", directoryHint: .isDirectory)
     let app = dir.appending(path: "Baby.app", directoryHint: .isDirectory)
-    try buildAppBundle(at: app, version: "1.0.0", build: 1)
+    try await buildAppBundle(at: app, version: "1.0.0", build: 1)
     let suite = "baby.tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -344,14 +360,14 @@ func preservesStagedUpdateWhenNewerReleaseCannotBeInstalled(launchArguments: [St
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { Installer.remove(root) }
 
-  let v11 = try packageRelease(in: root, version: "1.1.0", build: 2)
-  let v12 = try packageRelease(in: root, version: "1.2.0", build: 3)
+  let v11 = try await packageRelease(in: root, version: "1.1.0", build: 2)
+  let v12 = try await packageRelease(in: root, version: "1.2.0", build: 3)
 
   // Upgrades staged v1.1 -> v1.2 and immediately installs without returning .ready
   do {
     let dir = root.appending(path: "upgrade", directoryHint: .isDirectory)
     let app = dir.appending(path: "Baby.app", directoryHint: .isDirectory)
-    try buildAppBundle(at: app, version: "1.0.0", build: 1)
+    try await buildAppBundle(at: app, version: "1.0.0", build: 1)
     let suite = "baby.tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -382,7 +398,7 @@ func preservesStagedUpdateWhenNewerReleaseCannotBeInstalled(launchArguments: [St
   do {
     let dir = root.appending(path: "rollback", directoryHint: .isDirectory)
     let app = dir.appending(path: "Baby.app", directoryHint: .isDirectory)
-    try buildAppBundle(at: app, version: "1.0.0", build: 1)
+    try await buildAppBundle(at: app, version: "1.0.0", build: 1)
     let suite = "baby.tests.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -422,8 +438,8 @@ func preservesStagedUpdateWhenNewerReleaseCannotBeInstalled(launchArguments: [St
 
   let dir = root.appending(path: "quit", directoryHint: .isDirectory)
   let app = dir.appending(path: "Baby.app", directoryHint: .isDirectory)
-  try buildAppBundle(at: app, version: "1.0.0", build: 1)
-  let v11 = try packageRelease(in: root, version: "1.1.0", build: 2)
+  try await buildAppBundle(at: app, version: "1.0.0", build: 1)
+  let v11 = try await packageRelease(in: root, version: "1.1.0", build: 2)
 
   let token = "updater-quit-\(UUID().uuidString)"
   defer { MockURLProtocol.unregister(token) }
@@ -522,8 +538,8 @@ func waitsForAnInstallationBeforeQuitting(restart: Bool) async throws {
   let defaults = try #require(UserDefaults(suiteName: suite))
   defer { defaults.removePersistentDomain(forName: suite) }
   let app = root.appending(path: "Baby.app")
-  try buildAppBundle(at: app, version: "1.0.0", build: 1)
-  let next = try packageRelease(in: root, version: "1.1.0", build: 2)
+  try await buildAppBundle(at: app, version: "1.0.0", build: 1)
+  let next = try await packageRelease(in: root, version: "1.1.0", build: 2)
   let token = "updater-quit-wait-\(UUID())"
   defer { MockURLProtocol.unregister(token) }
   let transport = makeMockTransport(token) { request in
@@ -558,8 +574,8 @@ func waitsForAnInstallationBeforeQuitting(restart: Bool) async throws {
   let defaults = try #require(UserDefaults(suiteName: suite))
   defer { defaults.removePersistentDomain(forName: suite) }
   let app = root.appending(path: "Baby.app")
-  try buildAppBundle(at: app, version: "1.0.0", build: 1)
-  let next = try packageRelease(in: root, version: "1.1.0", build: 2)
+  try await buildAppBundle(at: app, version: "1.0.0", build: 1)
+  let next = try await packageRelease(in: root, version: "1.1.0", build: 2)
   let token = "updater-stranded-\(UUID())"
   defer { MockURLProtocol.unregister(token) }
   let transport = makeMockTransport(token) { request in
@@ -598,8 +614,8 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
   let defaults = try #require(UserDefaults(suiteName: suite))
   defer { defaults.removePersistentDomain(forName: suite) }
   let app = root.appending(path: "Baby.app", directoryHint: .isDirectory)
-  try buildAppBundle(at: app, version: "1.0.0", build: 1)
-  let next = try packageRelease(in: root, version: "1.1.0", build: 2)
+  try await buildAppBundle(at: app, version: "1.0.0", build: 1)
+  let next = try await packageRelease(in: root, version: "1.1.0", build: 2)
   let token = "updater-recovery-keep-\(UUID())"
   defer { MockURLProtocol.unregister(token) }
   let transport = makeMockTransport(token) { request in
@@ -630,15 +646,13 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
       atPath: staging.appending(path: Installer.recoveryMarker).path))
 
   // simulate the old process having exited so removeLeftovers evaluates the staging folder
-  let exited = Process()
-  exited.executableURL = URL(filePath: "/usr/bin/true")
-  try exited.run()
-  exited.waitUntilExit()
+  let exited = try await runProcess("/usr/bin/true", [])
+  #expect(exited.status == 0)
   let fields = staging.lastPathComponent.dropFirst(Installer.stagingPrefix.count).split(
     separator: "-")
   try #require(fields.count == 3)
   let retired = root.appending(
-    path: "\(Installer.stagingPrefix)\(fields[0])-\(exited.processIdentifier)-\(fields[2])")
+    path: "\(Installer.stagingPrefix)\(fields[0])-\(exited.pid)-\(fields[2])")
   try FileManager.default.moveItem(at: staging, to: retired)
 
   // without the new build running, the recovery marker keeps the previous bundle safe
@@ -662,8 +676,8 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
   let defaults = try #require(UserDefaults(suiteName: suite))
   defer { defaults.removePersistentDomain(forName: suite) }
   let app = root.appending(path: "Baby.app")
-  try buildAppBundle(at: app, version: "1.0.0", build: 1)
-  var release = try packageRelease(in: root, version: "1.1.0", build: 2).release
+  try await buildAppBundle(at: app, version: "1.0.0", build: 1)
+  var release = try await packageRelease(in: root, version: "1.1.0", build: 2).release
   release.expiresAt = "2026-12-01T00:00:00Z"
   let feed = try Feed.seal(release, privateKey: signingKey)
   let token = "updater-expired-\(UUID())"
@@ -692,8 +706,8 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
   defer { defaults.removePersistentDomain(forName: suite) }
 
   let app = root.appending(path: "Baby.app", directoryHint: .isDirectory)
-  try buildAppBundle(at: app, version: "1.0.0", build: 5)
-  let current = try packageRelease(in: root, version: "1.0.0", build: 5)
+  try await buildAppBundle(at: app, version: "1.0.0", build: 5)
+  let current = try await packageRelease(in: root, version: "1.0.0", build: 5)
 
   let calls = OSAllocatedUnfairLock(initialState: 0)
   let token = "updater-clock-\(UUID())"
@@ -758,8 +772,8 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
   defer { defaults.removePersistentDomain(forName: suite) }
 
   let app = root.appending(components: "AppTranslocation", "Baby.app")
-  try buildAppBundle(at: app, version: "1.0.0", build: 1)
-  let next = try packageRelease(in: root, version: "1.1.0", build: 2)
+  try await buildAppBundle(at: app, version: "1.0.0", build: 1)
+  let next = try await packageRelease(in: root, version: "1.1.0", build: 2)
 
   let calls = OSAllocatedUnfairLock(initialState: 0)
   let token = "updater-available-clock-\(UUID())"
@@ -798,7 +812,7 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { Installer.remove(root) }
 
-  let next = try packageRelease(in: root, version: "1.1.0", build: 2)
+  let next = try await packageRelease(in: root, version: "1.1.0", build: 2)
   let artifact = try #require(next.release.artifacts.first)
 
   func stagingFolders(in dir: URL) throws -> [URL] {
