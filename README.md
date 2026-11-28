@@ -147,7 +147,7 @@ GitHub Pages must use "GitHub Actions" as its source.
 ### How updates are trusted
 
 Baby reads `https://rselbach.github.io/baby/update.json`, checking it at
-launch and then daily. A feed is accepted only if:
+launch and then hourly. A feed is accepted only if:
 
 - one of its Ed25519 signatures is by a key the build trusts, signed over a
   `baby-update-feed-v1` context;

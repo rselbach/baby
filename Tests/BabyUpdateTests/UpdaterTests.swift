@@ -683,7 +683,7 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
 }
 
 @MainActor
-@Test func throttlesDailyChecksAndHandlesClockSkewUsingInjectedClock() async throws {
+@Test func throttlesHourlyChecksAndHandlesClockSkewUsingInjectedClock() async throws {
   let root = FileManager.default.temporaryDirectory.appending(path: "updater-\(UUID())")
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { Installer.remove(root) }
@@ -721,22 +721,22 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
   #expect(calls.withLock { $0 } == 1)
   #expect(defaults.object(forKey: "lastUpdateCheck") as? Date == start)
 
-  // still throttled one second before 24 hours have elapsed, reading now() once
-  clock.withLock { $0 = start.addingTimeInterval(24 * 60 * 60 - 1) }
+  // still throttled one second before an hour has elapsed, reading now() once
+  clock.withLock { $0 = start.addingTimeInterval(60 * 60 - 1) }
   let readsBeforeThrottle = clockReads.withLock { $0 }
   await updater.checkIfDue()
   #expect(calls.withLock { $0 } == 1)
   #expect(clockReads.withLock { $0 } == readsBeforeThrottle + 1)
 
-  // due again once 24 hours have elapsed
-  let nextDay = start.addingTimeInterval(24 * 60 * 60)
-  clock.withLock { $0 = nextDay }
+  // due again once an hour has elapsed
+  let nextHour = start.addingTimeInterval(60 * 60)
+  clock.withLock { $0 = nextHour }
   await updater.checkIfDue()
   #expect(calls.withLock { $0 } == 2)
-  #expect(defaults.object(forKey: "lastUpdateCheck") as? Date == nextDay)
+  #expect(defaults.object(forKey: "lastUpdateCheck") as? Date == nextHour)
 
   // clock skewed backward before lastUpdateCheck bypasses throttle and restamps
-  let skewed = nextDay.addingTimeInterval(-1)
+  let skewed = nextHour.addingTimeInterval(-1)
   clock.withLock { $0 = skewed }
   await updater.checkIfDue()
   #expect(calls.withLock { $0 } == 3)
@@ -781,15 +781,15 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
   #expect(calls.withLock { $0 } == 1)
   #expect(defaults.object(forKey: "lastUpdateCheck") as? Date == start)
 
-  clock.withLock { $0 = start.addingTimeInterval(24 * 60 * 60 - 1) }
+  clock.withLock { $0 = start.addingTimeInterval(60 * 60 - 1) }
   await updater.checkIfDue()
   #expect(calls.withLock { $0 } == 1)
 
-  let nextDay = start.addingTimeInterval(24 * 60 * 60)
-  clock.withLock { $0 = nextDay }
+  let nextHour = start.addingTimeInterval(60 * 60)
+  clock.withLock { $0 = nextHour }
   await updater.checkIfDue()
   #expect(calls.withLock { $0 } == 2)
-  #expect(defaults.object(forKey: "lastUpdateCheck") as? Date == nextDay)
+  #expect(defaults.object(forKey: "lastUpdateCheck") as? Date == nextHour)
 }
 
 @Test func cancelsStagingOnTimeoutAndBetweenStepsAndCleansUpStagingFolder() async throws {

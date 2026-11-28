@@ -36,12 +36,12 @@ public final class Updater {
   }
 
   static let defaultLaunchDelay: Duration = .seconds(10)
-  private static let pollInterval: TimeInterval = 60 * 60
-  private static let checkInterval: TimeInterval = 24 * 60 * 60
+  private static let pollInterval: TimeInterval = 15 * 60
+  private static let checkInterval: TimeInterval = 60 * 60
   private static let restartStagingLimit: Duration = .seconds(60)
 
   public private(set) var state: State = .idle
-  /// Whether Baby checks for updates on launch and daily.
+  /// Whether Baby checks for updates on launch and hourly.
   public var automaticChecks: Bool {
     didSet { defaults.set(automaticChecks, forKey: Key.automaticChecks) }
   }
