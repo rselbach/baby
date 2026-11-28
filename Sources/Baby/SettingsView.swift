@@ -1,4 +1,5 @@
 import AppKit
+import BabyIntegrations
 import BabyUpdate
 import ServiceManagement
 import SwiftUI
@@ -7,12 +8,18 @@ import SwiftUI
 enum SettingsKey {
   /// Whether Baby starts preventing sleep as soon as it launches.
   static let activateOnLaunch = "activateOnLaunch"
+  /// Whether Baby installs lifecycle hooks/plugins for detected coding agents.
+  static let agentIntegrations = "agentIntegrations"
+  /// Agent identifiers explicitly opted out by the user.
+  static let excludedAgents = "excludedAgents"
 }
 
 /// The settings window content.
 struct SettingsView: View {
   /// Saved durations shared with the activation menu.
   let presets: ActivationPresets
+  /// Coding agent integration settings and sync state.
+  let integrations: AgentIntegrationPreferences
   /// The updater, or nil for builds that never update.
   let updater: Updater?
   /// Runs the updater's current action, such as checking or restarting.
@@ -23,6 +30,7 @@ struct SettingsView: View {
   @State private var presetMinutes = ""
   @State private var toolInstalled = false
   @State private var toolError: String?
+  @State private var showAgentDetails = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 20) {
@@ -52,6 +60,8 @@ struct SettingsView: View {
       presetEditor
       if let helper = CommandLineTool.helper {
         Divider()
+        codingAgents(helper)
+        Divider()
         commandLineTool(helper)
       }
       if let updater {
@@ -61,11 +71,19 @@ struct SettingsView: View {
     }
     .padding(30)
     .frame(width: 420, alignment: .leading)
-    .onAppear { loginStatus = SMAppService.mainApp.status }
+    .onAppear {
+      loginStatus = SMAppService.mainApp.status
+      if let helper = CommandLineTool.helper {
+        integrations.refresh(helper: helper)
+      }
+    }
     .onReceive(
       NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
     ) { _ in
       loginStatus = SMAppService.mainApp.status
+      if let helper = CommandLineTool.helper {
+        integrations.refresh(helper: helper)
+      }
     }
   }
 
@@ -141,6 +159,96 @@ struct SettingsView: View {
     guard let minutes = minutesToAdd else { return }
     presets.add(minutes: minutes)
     presetMinutes = ""
+  }
+
+  private func codingAgents(_ helper: URL) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Text("Coding agents")
+        .font(.headline)
+      option(
+        "Integrate with available agents",
+        detail: "Installs hooks for supported agents so your Mac stays awake while they work.",
+        isOn: Binding(
+          get: { integrations.enabled },
+          set: { integrations.setEnabled($0, helper: helper) }))
+      Text(agentSummary)
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .padding(.leading, 20)
+        .fixedSize(horizontal: false, vertical: true)
+      if integrations.installedAgents.contains(.codex) {
+        Text("Codex may ask you to review and trust new hooks via /hooks.")
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .padding(.leading, 20)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      DisclosureGroup("Choose agents", isExpanded: $showAgentDetails) {
+        VStack(alignment: .leading, spacing: 6) {
+          ForEach(integrations.statuses, id: \.agent) { status in
+            HStack {
+              Toggle(
+                status.agent.displayName,
+                isOn: Binding(
+                  get: { !integrations.excluded.contains(status.agent) },
+                  set: { integrations.setIncluded($0, for: status.agent, helper: helper) })
+              )
+              .toggleStyle(.checkbox)
+              .disabled(!integrations.enabled || !status.detected)
+              Spacer()
+              Text(agentBadge(for: status))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
+        .padding(.top, 6)
+        .padding(.leading, 4)
+      }
+      .padding(.leading, 20)
+      if let generalError = integrations.generalError {
+        Text(generalError)
+          .font(.callout)
+          .foregroundStyle(.red)
+          .padding(.leading, 20)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      ForEach(Agent.allCases) { agent in
+        if let message = integrations.failures[agent] {
+          Text("\(agent.displayName): \(message)")
+            .font(.callout)
+            .foregroundStyle(.red)
+            .padding(.leading, 20)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+    }
+  }
+
+  private var agentSummary: String {
+    let installed = integrations.installedAgents.map(\.displayName)
+    let detected = integrations.detectedAgents.map(\.displayName)
+    if integrations.enabled {
+      if !installed.isEmpty {
+        return "Active for \(installed.formatted(.list(type: .and)))."
+      }
+      if !detected.isEmpty {
+        return "No detected agents are selected."
+      }
+      return "No supported coding agents found on this Mac."
+    }
+    if !detected.isEmpty {
+      return "Detected \(detected.formatted(.list(type: .and)))."
+    }
+    let all = Agent.allCases.map(\.displayName)
+    return "Supports \(all.formatted(.list(type: .and)))."
+  }
+
+  private func agentBadge(for status: AgentStatus) -> String {
+    if !status.detected { return "Not detected" }
+    if !integrations.enabled { return "Detected" }
+    if integrations.excluded.contains(status.agent) { return "Excluded" }
+    return status.installed ? "Active" : "Pending"
   }
 
   private func commandLineTool(_ helper: URL) -> some View {

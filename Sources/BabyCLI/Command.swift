@@ -1,3 +1,4 @@
+import BabyIntegrations
 import Foundation
 
 let usage = """
@@ -11,6 +12,9 @@ let usage = """
         Release a lease. Releasing a lease that already ended succeeds.
     baby status [--json]
         Show whether Baby is keeping the Mac awake, and for whom.
+    baby hook <hold|release> [--agent AGENT] [--for DURATION] [--pid PID] [--id ID] [--label LABEL]
+        Lifecycle hook entry point for coding agents. Reads hook JSON from stdin
+        and fails open with empty stdout.
 
   DURATION combines whole or decimal numbers with d, h, m, or s, such as
   90s, 45m, or 1h30m. Baby opens if it isn't running.
@@ -22,6 +26,7 @@ enum Command: Equatable {
   case hold(HoldOptions)
   case release(id: String)
   case status(json: Bool)
+  case hook(HookAction, HookOptions)
   case help
 }
 
@@ -68,6 +73,16 @@ extension Command {
       case ["--json"]: return .status(json: true)
       default: throw UsageError(message: "status only accepts --json")
       }
+    case "hook":
+      guard let actionName = rest.first, let action = HookAction(rawValue: actionName) else {
+        throw UsageError(message: "hook needs hold or release")
+      }
+      let allowed: Set<String> =
+        action == .hold
+        ? ["--agent", "--for", "--pid", "--id", "--label"]
+        : ["--agent", "--pid", "--id"]
+      let options = try parseHookOptions(Array(rest.dropFirst()), allowed: allowed)
+      return .hook(action, options)
     case "help", "-h", "--help":
       return .help
     default:
@@ -125,6 +140,55 @@ extension Command {
       }
     }
     return (options, [])
+  }
+
+  private static func parseHookOptions(
+    _ arguments: [String], allowed: Set<String>
+  ) throws(UsageError) -> HookOptions {
+    var options = HookOptions()
+    var index = arguments.startIndex
+    while index < arguments.endIndex {
+      let argument = arguments[index]
+      index += 1
+      if argument == "--" {
+        throw UsageError(message: "unexpected --")
+      }
+      guard argument.hasPrefix("-") else {
+        throw UsageError(message: "unexpected argument \(argument)")
+      }
+      var name = argument
+      var value: String?
+      if let equals = argument.firstIndex(of: "=") {
+        name = String(argument[..<equals])
+        value = String(argument[argument.index(after: equals)...])
+      }
+      guard allowed.contains(name) else { throw UsageError(message: "unknown option \(name)") }
+      if value == nil, index < arguments.endIndex {
+        value = arguments[index]
+        index += 1
+      }
+      guard let value else { throw UsageError(message: "\(name) needs a value") }
+      switch name {
+      case "--agent":
+        guard !value.isEmpty else { throw UsageError(message: "--agent needs a value") }
+        options.agent = value
+      case "--for":
+        guard let seconds = parseDuration(value) else {
+          throw UsageError(message: "invalid duration \(value); try 30m or 1h30m")
+        }
+        options.seconds = seconds
+      case "--pid":
+        guard let pid = Int32(value), pid > 0 else {
+          throw UsageError(message: "invalid process ID \(value)")
+        }
+        options.pid = pid
+      case "--id":
+        options.id = value
+      default:
+        options.label = value
+      }
+    }
+    return options
   }
 
   /// Parses durations such as "90s", "45m", "2h", or "1h30m" into seconds.

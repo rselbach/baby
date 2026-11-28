@@ -19,12 +19,20 @@ last one ends.
   holds your lease for a while; the leases are listed with a way to release
   each one.
 - **Settings** turns on Start at Login and Activate on Launch, edits the
-  durations under Activate for, installs the command line tool, and checks for
-  updates.
+  durations under Activate for, installs coding agent hooks and the command line
+  tool, and checks for updates.
 
 Your own lease keeps both the system and the display awake. A lease from an
 agent or script keeps only the system awake, so an overnight job doesn't
 light the screen. The icon is faded while only those leases are held.
+
+## Coding agents
+
+In Settings, **Integrate with available agents** installs lifecycle hooks or
+plugins for the coding agents detected on your Mac — **Antigravity**,
+**Claude Code**, **Codex**, **OpenCode**, and **Pi** — so your Mac stays awake
+while an agent is working and releases the lease as soon as the turn finishes.
+Turning it off removes only Baby's own hook entries and managed plugin files.
 
 ## The `baby` command
 
@@ -41,6 +49,7 @@ baby run [--for DURATION] [--id ID] [--label LABEL] [--] COMMAND [ARG...]
 baby hold [--for DURATION] [--pid PID] [--id ID] [--label LABEL]
 baby release [--] ID
 baby status [--json]
+baby hook <hold|release> [--agent AGENT] [--for DURATION] [--pid PID] [--id ID] [--label LABEL]
 ```
 
 - `baby run make test` keeps the Mac awake until `make test` exits. The lease
@@ -51,6 +60,10 @@ baby status [--json]
   existing ID replaces that lease.
 - `baby release` succeeds even if the lease already ended, so retries are safe.
 - `baby status --json` prints `{"awake": …, "leases": […], "running": …}`.
+- `baby hook` is the lifecycle hook entry point invoked by coding-agent
+  integrations. It reads the agent's JSON payload from `stdin`, resolves the
+  parent agent process when `--pid` is omitted, prints nothing to `stdout`, and
+  fails open so a hook never interrupts an agent.
 
 A DURATION combines numbers with `d`, `h`, `m`, or `s`, such as `90s`, `45m`,
 or `1h30m`. `run` and `hold` open Baby if it isn't running.
@@ -139,7 +152,8 @@ launch and then daily. A feed is accepted only if:
 - one of its Ed25519 signatures is by a key the build trusts, signed over a
   `baby-update-feed-v1` context;
 - it hasn't expired;
-- its build is no lower than any build Baby has already seen.
+- its build is no lower than any build Baby has already seen, nor, if the
+  feed never expires, than the running build.
 
 A downloaded ZIP must match the feed's size and SHA-256. The app inside must
 match the feed's version and build, and must be Developer ID signed by the

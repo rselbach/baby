@@ -7,12 +7,15 @@ let package = Package(
   targets: [
     .target(name: "BabyUpdate"),
     .target(name: "BabyControl"),
-    .executableTarget(name: "Baby", dependencies: ["BabyUpdate", "BabyControl"]),
-    .executableTarget(name: "BabyCLI", dependencies: ["BabyControl"]),
+    .target(name: "BabyIntegrations"),
+    .executableTarget(
+      name: "Baby", dependencies: ["BabyUpdate", "BabyControl", "BabyIntegrations"]),
+    .executableTarget(name: "BabyCLI", dependencies: ["BabyControl", "BabyIntegrations"]),
     .executableTarget(name: "baby-update-tool", dependencies: ["BabyUpdate"]),
-    .testTarget(name: "BabyTests", dependencies: ["Baby"]),
+    .testTarget(name: "BabyTests", dependencies: ["Baby", "BabyIntegrations"]),
     .testTarget(name: "BabyControlTests", dependencies: ["BabyControl"]),
-    .testTarget(name: "BabyCLITests", dependencies: ["BabyCLI"]),
+    .testTarget(name: "BabyCLITests", dependencies: ["BabyCLI", "BabyIntegrations"]),
+    .testTarget(name: "BabyIntegrationsTests", dependencies: ["BabyIntegrations"]),
     .testTarget(name: "BabyUpdateTests", dependencies: ["BabyUpdate", "baby-update-tool"]),
   ]
 )

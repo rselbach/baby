@@ -81,6 +81,8 @@ func main() {
       }
     case .status(let json):
       try status(json: json)
+    case .hook(let action, let options):
+      runHook(action: action, options: options)
     }
   } catch {
     fail(error.localizedDescription)

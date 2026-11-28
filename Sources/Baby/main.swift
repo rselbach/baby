@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     title: "Check for Updates…", action: #selector(performUpdateAction), keyEquivalent: "")
   private let updater = Updater()
   private let presets = ActivationPresets()
+  private let integrations = AgentIntegrationPreferences()
   private let log = Logger(subsystem: "com.rselbach.baby", category: "control")
   private var leases = LeaseSet()
   private var leaseItems: [NSMenuItem] = []
@@ -102,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
     update()
     restoreLaunchState()
+    integrations.reconcileOnLaunch(helper: CommandLineTool.helper)
     updater?.start()
   }
 
@@ -302,6 +304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         contentViewController: NSHostingController(
           rootView: SettingsView(
             presets: presets,
+            integrations: integrations,
             updater: updater,
             updateAction: { [weak self] in self?.performUpdateAction() })))
       window.title = "Baby Settings"
