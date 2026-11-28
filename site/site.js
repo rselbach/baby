@@ -45,6 +45,11 @@
         !Array.isArray(release.artifacts)) {
       throw new Error("feed payload is not a stable Baby release");
     }
+    // feeds signed before expiry existed have no expires_at and never expire
+    if (release.expires_at !== undefined &&
+        !(typeof release.expires_at === "string" && Date.parse(release.expires_at) > Date.now())) {
+      throw new Error("feed has expired");
+    }
     return release;
   }
 

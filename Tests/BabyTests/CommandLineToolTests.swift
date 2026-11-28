@@ -35,6 +35,19 @@ private func temporaryFolder() throws -> URL {
   #expect(!CommandLineTool.isInstalled(old, at: link))
 }
 
+@Test func refusesToLinkATranslocatedCopy() throws {
+  let root = try temporaryFolder()
+  defer { try? FileManager.default.removeItem(at: root) }
+  let link = root.appending(path: "bin/baby")
+  let installed = root.appending(path: "Applications/Baby.app/Contents/Helpers/baby")
+  let translocated = root.appending(
+    path: "AppTranslocation/1F2E3D4C/d/Baby.app/Contents/Helpers/baby")
+
+  try CommandLineTool.install(installed, at: link)
+  #expect(throws: CocoaError.self) { try CommandLineTool.install(translocated, at: link) }
+  #expect(CommandLineTool.isInstalled(installed, at: link))
+}
+
 @Test func refusesToReplaceOtherFilesAndLinks() throws {
   let root = try temporaryFolder()
   defer { try? FileManager.default.removeItem(at: root) }

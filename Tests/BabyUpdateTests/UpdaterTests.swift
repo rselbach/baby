@@ -217,7 +217,7 @@ private func installedBuild(at app: URL) -> String? {
   let build10 = try packageRelease(in: root, version: "1.2.0", build: 10)
   let build9 = try packageRelease(in: root, version: "1.1.0", build: 9)
 
-  let servedFeed = OSAllocatedUnfairLock(initialState: build10.feed)
+  let servedFeed = OSAllocatedUnfairLock(initialState: build9.feed)
   let token = "updater-rollback-\(UUID().uuidString)"
   defer { MockURLProtocol.unregister(token) }
   let transport = makeMockTransport(token) { _ in
@@ -229,10 +229,29 @@ private func installedBuild(at app: URL) -> String? {
     os: OSVersion("14.5")!, arch: "arm64", publicKey: signingKey.publicKey,
     codeRequirement: adHocRequirement)
 
+  // an expiring feed may lag the running build, as while a release deploys
+  var lagging = build9.release
+  lagging.expiresAt = "2999-01-01T00:00:00Z"
+  let laggingFeed = try Feed.seal(lagging, privateKey: signingKey)
+  servedFeed.withLock { $0 = laggingFeed }
+  await updater.check()
+  #expect(updater.state == .upToDate)
+
+  // one that never expires can't, even before any newer feed was seen
+  servedFeed.withLock { $0 = build9.feed }
+  await updater.check()
+  #expect(updater.state == .failed(FeedError.rollback(seen: 10, got: 9).localizedDescription))
+
+  servedFeed.withLock { $0 = build10.feed }
   await updater.check()
   #expect(updater.state == .upToDate)
 
   servedFeed.withLock { $0 = build9.feed }
+  await updater.check()
+  #expect(updater.state == .failed(FeedError.rollback(seen: 10, got: 9).localizedDescription))
+
+  // once a newer feed was seen, an expiring older one is refused too
+  servedFeed.withLock { $0 = laggingFeed }
   await updater.check()
   #expect(updater.state == .failed(FeedError.rollback(seen: 10, got: 9).localizedDescription))
 }

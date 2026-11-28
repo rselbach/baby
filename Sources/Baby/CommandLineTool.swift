@@ -25,6 +25,16 @@ enum CommandLineTool {
     at link: URL = CommandLineTool.link,
     rename: (URL, URL) throws -> Void = atomicRename
   ) throws {
+    guard !isTemporary(helper) else {
+      throw CocoaError(
+        .fileWriteVolumeReadOnly,
+        userInfo: [
+          NSLocalizedDescriptionKey: """
+            Baby is running from a disk image or a temporary copy. Move Baby to \
+            your Applications folder, then install its tool.
+            """
+        ])
+    }
     let files = FileManager.default
     let directory = link.deletingLastPathComponent()
     try files.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -64,6 +74,14 @@ enum CommandLineTool {
     guard Darwin.rename(source.path, destination.path) == 0 else {
       throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
+  }
+
+  /// Whether `helper` is in a copy of Baby that goes away, such as one on a
+  /// mounted disk image or one macOS translocated, so a link to it would
+  /// break.
+  static func isTemporary(_ helper: URL) -> Bool {
+    helper.pathComponents.contains("AppTranslocation")
+      || (try? helper.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true
   }
 
   /// Whether `path` names the tool inside some app bundle, as in

@@ -145,7 +145,7 @@ public final class ControlServer: Sendable {
     guard getpeereid(client, &uid, &gid) == 0, uid == getuid(),
       (try? configure(client, timeout: 1)) != nil,
       let reply = try? ControlCoding.encoder().encode(
-        ControlResponse(error: "Baby is busy. Try again in a moment."))
+        ControlResponse(error: ControlError.busy.errorDescription))
     else { return }
     // the reply fits in an empty socket buffer, so this write doesn't block
     try? writeMessage(client, reply)

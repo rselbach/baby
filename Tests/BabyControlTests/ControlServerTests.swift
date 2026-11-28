@@ -113,15 +113,18 @@ func rejectsNonPositiveMaximumConnections(limit: Int) async {
     defer { server.stop() }
     // connections are accepted in order, so these two hold both slots
     let idle = try (0..<2).map { _ in try connectIdle(to: url) }
-    let busy = try await send(ControlRequest(command: .status), to: url)
-    #expect(busy.error == "Baby is busy. Try again in a moment.")
+    await #expect(throws: ControlError.busy) {
+      try await send(ControlRequest(command: .status), to: url)
+    }
 
     // the slots free up as the idle connections close
     idle.forEach { close($0) }
-    var response = busy
-    for _ in 0..<50 where response.error != nil {
+    var response: ControlResponse?
+    for _ in 0..<50 where response == nil {
       try await Task.sleep(for: .milliseconds(100))
-      response = try await send(ControlRequest(command: .status), to: url)
+      do {
+        response = try await send(ControlRequest(command: .status), to: url)
+      } catch ControlError.busy {}
     }
     #expect(response == ControlResponse())
   }

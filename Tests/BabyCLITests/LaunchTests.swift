@@ -67,6 +67,30 @@ private let status = ControlRequest(command: .status)
   #expect(script.sent.count == 6)
 }
 
+@Test func retriesABusyBabyWithoutOpeningIt() throws {
+  let script = Script([.failure(.busy), .failure(.busy), .success(ControlResponse())])
+  #expect(try send(status, launch: false, via: script.connection) == ControlResponse())
+  #expect(script.opened == 0)
+  #expect(script.sent.count == 3)
+}
+
+@Test func reportsABusyBabyThatQuitsAsNotRunning() {
+  let script = Script([.failure(.busy)])
+  #expect(throws: ControlError.notRunning) {
+    try send(status, launch: false, via: script.connection)
+  }
+  #expect(script.sent.count == 2)
+}
+
+@Test func givesUpOnABabyThatStaysBusy() {
+  let script = Script(Array(repeating: .failure(.busy), count: 6))
+  #expect(throws: ControlError.busy) {
+    try send(status, launch: true, via: script.connection)
+  }
+  #expect(script.opened == 0)
+  #expect(script.sent.count == 6)
+}
+
 @Test func reportsErrorsBabySends() {
   let script = Script([.success(ControlResponse(error: "Process 99 is not running."))])
   #expect(throws: CLIError(message: "Process 99 is not running.")) {

@@ -4,7 +4,8 @@ import Foundation
 /// Sends requests to a running Baby.
 public enum ControlClient {
   /// Sends `request` to the Baby listening at `url` and returns its reply.
-  /// Throws ``ControlError/notRunning`` when nothing is listening.
+  /// Throws ``ControlError/notRunning`` when nothing is listening and
+  /// ``ControlError/busy`` when Baby turns the connection away.
   public static func send(
     _ request: ControlRequest, to url: URL = ControlSocket.defaultURL
   ) throws -> ControlResponse {
@@ -27,10 +28,13 @@ public enum ControlClient {
       // still waiting to be read
     }
     let reply = try readMessage(fd)
+    let response: ControlResponse
     do {
-      return try ControlCoding.decoder().decode(ControlResponse.self, from: reply)
+      response = try ControlCoding.decoder().decode(ControlResponse.self, from: reply)
     } catch {
       throw ControlError.badMessage
     }
+    if response.error == ControlError.busy.errorDescription { throw ControlError.busy }
+    return response
   }
 }

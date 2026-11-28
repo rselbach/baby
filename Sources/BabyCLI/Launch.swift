@@ -19,17 +19,19 @@ struct BabyConnection {
   var attempts = 100
 }
 
-// send sends request to Baby, opening it first when launch is set and Baby
-// isn't running.
+// send sends request to Baby, retrying while Baby is busy, and opening it
+// first when launch is set and Baby isn't running.
 func send(
   _ request: ControlRequest, launch: Bool, via connection: BabyConnection = BabyConnection()
 ) throws -> ControlResponse {
   let response: ControlResponse
   do {
     response = try connection.send(request)
+  } catch ControlError.busy {
+    response = try waitForBaby(request, via: connection, starting: false)
   } catch ControlError.notRunning where launch {
     try connection.open()
-    response = try waitForBaby(request, via: connection)
+    response = try waitForBaby(request, via: connection, starting: true)
   }
   if let error = response.error { throw CLIError(message: error) }
   return response
@@ -53,17 +55,23 @@ func hold(
   return lease
 }
 
-func waitForBaby(_ request: ControlRequest, via connection: BabyConnection) throws
-  -> ControlResponse
+// waitForBaby retries request while Baby is busy and, when starting, while
+// it isn't running yet.
+func waitForBaby(_ request: ControlRequest, via connection: BabyConnection, starting: Bool)
+  throws -> ControlResponse
 {
+  var failure: any Error = CLIError(message: "Baby did not start")
   for _ in 0..<connection.attempts {
     do {
       return try connection.send(request)
-    } catch ControlError.notRunning {
-      connection.pause()
+    } catch ControlError.notRunning where starting {
+      failure = CLIError(message: "Baby did not start")
+    } catch ControlError.busy {
+      failure = ControlError.busy
     }
+    connection.pause()
   }
-  throw CLIError(message: "Baby did not start")
+  throw failure
 }
 
 // openBaby opens the Baby.app this tool ships in, or the installed Baby,

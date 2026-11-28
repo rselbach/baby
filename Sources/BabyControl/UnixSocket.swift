@@ -7,6 +7,8 @@ public enum ControlError: LocalizedError, Equatable, Sendable {
   case notRunning
   /// Another Baby already owns this control socket.
   case alreadyRunning
+  /// Baby is serving as many connections as it allows; try again shortly.
+  case busy
   /// The socket path does not fit in a socket address.
   case pathTooLong(String)
   /// The other end sent something that is not a control message.
@@ -18,6 +20,7 @@ public enum ControlError: LocalizedError, Equatable, Sendable {
     switch self {
     case .notRunning: "Baby is not running."
     case .alreadyRunning: "Baby is already running."
+    case .busy: "Baby is busy. Try again in a moment."
     case .pathTooLong(let path): "The control socket path is too long: \(path)"
     case .badMessage: "Baby sent a reply that could not be read."
     case .system(let call, let code): "\(call) failed: \(String(cString: strerror(code)))"

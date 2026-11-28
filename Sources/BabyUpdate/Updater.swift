@@ -261,12 +261,17 @@ public final class Updater {
 
   // fetchRelease verifies the feed and refuses one that has expired or is
   // older than any already verified, so a replayed old feed can neither roll
-  // Baby back nor hide newer releases for long.
+  // Baby back nor hide newer releases for long. A feed that never expires
+  // must not be older than the running build either, or replaying one would
+  // hide newer releases forever. An expiring one may be older, as while a
+  // release's feed deploys; replaying one hides newer releases at most until
+  // it expires, up to Feed.validity after it was signed.
   private func fetchRelease(timeout: TimeInterval = 60) async throws -> Release {
     let release = try Feed.open(
       try await transport.fetchFeed(timeout: timeout), publicKey: publicKey)
     try release.checkFresh(at: now())
-    let seen = defaults.integer(forKey: Key.highestBuildSeen)
+    let stored = defaults.integer(forKey: Key.highestBuildSeen)
+    let seen = release.expiresAt == nil ? max(stored, build) : stored
     guard release.build >= seen else {
       throw FeedError.rollback(seen: seen, got: release.build)
     }

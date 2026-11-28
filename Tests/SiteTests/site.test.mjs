@@ -153,3 +153,13 @@ test("the awake demo remains usable without a verified feed", async () => {
   assert.equal(element("toggle")["aria-pressed"], "false");
   assert.equal(element("#state span").textContent, "Sleep allowed");
 });
+
+test("keeps the fallback for an expired or malformed expiry", async () => {
+  const fresh = { ...release(), expires_at: "2999-01-01T00:00:00Z" };
+  assert.equal((await render(envelope(fresh))).element("download").href, prefix + "Installer.dmg");
+  for (const expires_at of ["2020-01-01T00:00:00Z", "soon", 0]) {
+    const { element, warnings } = await render(envelope({ ...release(), expires_at }));
+    assert.equal(element("download").href, fallback);
+    assert.equal(warnings.length, 1);
+  }
+});
