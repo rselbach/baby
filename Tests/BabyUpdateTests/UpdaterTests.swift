@@ -545,10 +545,19 @@ func waitsForAnInstallationBeforeQuitting(restart: Bool) async throws {
   let transport = makeMockTransport(token) { request in
     request.url == UpdateConfig.feedURL ? .init(body: next.feed) : .init(body: next.zip)
   }
+  let (entered, enteredContinuation) = AsyncStream.makeStream(of: Void.self)
+  let (release, releaseContinuation) = AsyncStream.makeStream(of: Void.self)
+  defer { releaseContinuation.finish() }
   let updater = Updater(
     version: "1.0.0", build: 1, bundleURL: app, defaults: defaults, transport: transport,
     os: OSVersion("14.5")!, arch: "arm64", publicKey: signingKey.publicKey,
-    codeRequirement: adHocRequirement, relaunch: { _ in })
+    codeRequirement: adHocRequirement, relaunch: { _ in },
+    beforeInstall: {
+      enteredContinuation.yield()
+      enteredContinuation.finish()
+      var iterator = release.makeAsyncIterator()
+      _ = await iterator.next()
+    })
   await updater.check()
   try #require(updater.state == .ready(version: "1.1.0"))
   let installation = Task {
@@ -556,9 +565,15 @@ func waitsForAnInstallationBeforeQuitting(restart: Bool) async throws {
     await updater.installBeforeQuit()
     return true
   }
-  while updater.state == .ready(version: "1.1.0") { await Task.yield() }
+  var enteredIterator = entered.makeAsyncIterator()
+  _ = await enteredIterator.next()
+  #expect(updater.state == .installing)
   #expect(updater.state.needsInstallationBeforeQuit)
-  await updater.installBeforeQuit()
+  let quitWait = Task { await updater.installBeforeQuit() }
+  await Task.yield()
+  releaseContinuation.yield()
+  releaseContinuation.finish()
+  await quitWait.value
   #expect(updater.state == .installed)
   #expect(!updater.state.needsInstallationBeforeQuit)
   #expect(installedBuild(at: app) == "2")

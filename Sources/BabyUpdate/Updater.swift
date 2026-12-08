@@ -60,6 +60,7 @@ public final class Updater {
   private let relaunch: @Sendable ([String]) throws -> Void
   private let now: @Sendable () -> Date
   private let launchDelay: Duration
+  private let beforeInstall: @Sendable () async -> Void
   private var staged: Staged?
   private var timer: Timer?
   private var installationWaiters: [CheckedContinuation<Void, Never>] = []
@@ -95,7 +96,8 @@ public final class Updater {
       try Installer.runAfterExit(of: getpid(), $0)
     },
     now: @escaping @Sendable () -> Date = { Date() },
-    launchDelay: Duration = defaultLaunchDelay
+    launchDelay: Duration = defaultLaunchDelay,
+    beforeInstall: @escaping @Sendable () async -> Void = {}
   ) {
     self.version = version
     self.build = build
@@ -109,6 +111,7 @@ public final class Updater {
     self.relaunch = relaunch
     self.now = now
     self.launchDelay = launchDelay
+    self.beforeInstall = beforeInstall
     self.automaticChecks = defaults.object(forKey: Key.automaticChecks) as? Bool ?? true
   }
 
@@ -197,7 +200,8 @@ public final class Updater {
     }
     do {
       try await Self.install(
-        staged, over: bundleURL, runningBuild: build, os: os, requirement: codeRequirement)
+        staged, over: bundleURL, runningBuild: build, os: os, requirement: codeRequirement,
+        beforeInstall: beforeInstall)
     } catch {
       discardStaged()
       state = .failed(error.localizedDescription)
@@ -234,7 +238,8 @@ public final class Updater {
     defer { finishInstallation() }
     do {
       try await Self.install(
-        staged, over: bundleURL, runningBuild: build, os: os, requirement: codeRequirement)
+        staged, over: bundleURL, runningBuild: build, os: os, requirement: codeRequirement,
+        beforeInstall: beforeInstall)
       state = .installed
     } catch {
       discardStaged()
@@ -368,8 +373,9 @@ public final class Updater {
   @concurrent
   private static func install(
     _ staged: Staged, over installed: URL, runningBuild: Int, os: OSVersion,
-    requirement: String
+    requirement: String, beforeInstall: @escaping @Sendable () async -> Void = {}
   ) async throws {
+    await beforeInstall()
     let plist = installed.appending(components: "Contents", "Info.plist")
     let installedBuild = NSDictionary(contentsOf: plist)?["CFBundleVersion"] as? String
     guard installedBuild == String(runningBuild) else {

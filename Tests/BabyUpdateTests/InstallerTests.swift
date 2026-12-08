@@ -59,16 +59,25 @@ private func exitedPID() throws -> pid_t {
   let root = try temporaryFolder()
   defer { Installer.remove(root) }
   let marker = root.appending(path: "relaunched with spaces")
-  let sleeper = Process()
-  sleeper.executableURL = URL(filePath: "/bin/sleep")
-  sleeper.arguments = ["0.5"]
-  try sleeper.run()
+  let input = Pipe()
+  let child = Process()
+  child.executableURL = URL(filePath: "/bin/cat")
+  child.standardInput = input
+  child.standardOutput = FileHandle.nullDevice
+  try child.run()
+  defer {
+    try? input.fileHandleForWriting.close()
+    if child.isRunning { child.terminate() }
+    child.waitUntilExit()
+  }
 
-  try Installer.runAfterExit(of: sleeper.processIdentifier, ["/usr/bin/touch", marker.path])
+  try Installer.runAfterExit(of: child.processIdentifier, ["/usr/bin/touch", marker.path])
   try await Task.sleep(for: .milliseconds(200))
+  #expect(child.isRunning)
   #expect(!FileManager.default.fileExists(atPath: marker.path))
 
-  sleeper.waitUntilExit()
+  try input.fileHandleForWriting.close()
+  child.waitUntilExit()
   for _ in 0..<50 where !FileManager.default.fileExists(atPath: marker.path) {
     try await Task.sleep(for: .milliseconds(100))
   }
