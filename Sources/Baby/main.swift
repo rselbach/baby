@@ -24,7 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var expiryTimer: Timer?
   private var processWatchers: [Int32: any DispatchSourceProcess] = [:]
   private var server: ControlServer?
-  private var settingsWindow: NSWindow?
+  private var settingsController: SettingsWindowController?
   private var menuIsOpen = false
   private var willRelaunchForUpdate = false
 
@@ -299,22 +299,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   @objc private func showSettings() {
-    if settingsWindow == nil {
-      let window = NSWindow(
-        contentViewController: NSHostingController(
-          rootView: SettingsView(
-            presets: presets,
-            integrations: integrations,
-            updater: updater,
-            updateAction: { [weak self] in self?.performUpdateAction() })))
-      window.title = "Baby Settings"
-      window.styleMask = [.titled, .closable]
-      window.isReleasedWhenClosed = false
-      window.center()
-      settingsWindow = window
+    if settingsController == nil {
+      settingsController = SettingsWindowController(
+        presets: presets,
+        integrations: integrations,
+        updater: updater,
+        updateAction: { [weak self] in self?.performUpdateAction() })
     }
-    NSApp.activate()
-    settingsWindow?.makeKeyAndOrderFront(nil)
+    settingsController?.show()
   }
 
   // performUpdateAction does what the update item offers: restart into a
