@@ -93,7 +93,29 @@ private func makeTempEnv() throws -> (root: URL, env: AgentEnvironment, helper: 
   #expect(AgentIntegrations.isDetected(.antigravity, in: env))
   #expect(AgentIntegrations.isDetected(.pi, in: env))
   #expect(!AgentIntegrations.isDetected(.codex, in: env))
+  #expect(!AgentIntegrations.isDetected(.copilot, in: env))
   #expect(!AgentIntegrations.isDetected(.opencode, in: env))
+
+  // Copilot CLI is detected via ~/.copilot, COPILOT_HOME, or a `copilot` binary.
+  let copilotHome = env.homeDirectory.appending(path: ".copilot")
+  try FileManager.default.createDirectory(at: copilotHome, withIntermediateDirectories: true)
+  #expect(AgentIntegrations.isDetected(.copilot, in: env))
+  try FileManager.default.removeItem(at: copilotHome)
+  #expect(!AgentIntegrations.isDetected(.copilot, in: env))
+
+  let copilotBin = root.appending(components: "bin", "copilot")
+  try Data("#!/bin/sh\n".utf8).write(to: copilotBin)
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: copilotBin.path)
+  #expect(AgentIntegrations.isDetected(.copilot, in: env))
+
+  let customCopilotHome = root.appending(path: "custom-copilot", directoryHint: .isDirectory)
+  try FileManager.default.createDirectory(at: customCopilotHome, withIntermediateDirectories: true)
+  let customEnv = AgentEnvironment(
+    homeDirectory: env.homeDirectory,
+    applicationsDirectory: env.applicationsDirectory,
+    systemBinaryDirectories: [],
+    environment: ["COPILOT_HOME": customCopilotHome.path])
+  #expect(AgentIntegrations.isDetected(.copilot, in: customEnv))
 }
 
 @Test func installsUpdatesAndUninstallsAntigravityPreservingOtherHooks() throws {
@@ -361,4 +383,80 @@ private func makeTempEnv() throws -> (root: URL, env: AgentEnvironment, helper: 
   #expect(throws: IntegrationError.self) {
     try AgentIntegrations.install(.pi, helper: translocated, in: env)
   }
+}
+
+@Test func installsUpdatesAndUninstallsCopilotHooksSafely() throws {
+  let (root, env, helper) = try makeTempEnv()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let hooksDir = env.homeDirectory.appending(components: ".copilot", "hooks")
+  try FileManager.default.createDirectory(at: hooksDir, withIntermediateDirectories: true)
+  let siblingHook = hooksDir.appending(path: "greendale.json")
+  let siblingContent = "{\n  \"version\": 1,\n  \"hooks\": {}\n}\n"
+  try Data(siblingContent.utf8).write(to: siblingHook)
+
+  let babyHookURL = AgentIntegrations.configURL(for: .copilot, in: env)
+  #expect(babyHookURL == hooksDir.appending(path: "baby.json"))
+
+  try AgentIntegrations.install(.copilot, helper: helper, in: env)
+  #expect(AgentIntegrations.isInstalled(.copilot, helper: helper, in: env))
+
+  let json = try ConfigFiles.readJSONObject(at: babyHookURL)
+  #expect((json["version"] as? NSNumber)?.intValue == 1)
+  let hooks = try #require(json["hooks"] as? [String: Any])
+  for (event, action) in [
+    ("userPromptSubmitted", HookAction.hold),
+    ("preToolUse", HookAction.hold),
+    ("agentStop", HookAction.release),
+    ("sessionEnd", HookAction.release),
+  ] {
+    let handlers = try #require(hooks[event] as? [[String: Any]])
+    #expect(handlers.count == 1)
+    let entry = try #require(handlers.first)
+    #expect(entry["type"] as? String == "command")
+    #expect((entry["timeoutSec"] as? NSNumber)?.intValue == 5)
+    let bash = try #require(entry["bash"] as? String)
+    #expect(bash == HookConvention.shellCommand(helper: helper, action: action, agent: .copilot))
+    #expect(bash.hasSuffix("|| true"))
+  }
+
+  // Moving Baby.app updates the hook cleanly.
+  let movedHelper = root.appending(components: "Other", "Baby.app", "Contents", "Helpers", "baby")
+  #expect(!AgentIntegrations.isInstalled(.copilot, helper: movedHelper, in: env))
+  try AgentIntegrations.install(.copilot, helper: movedHelper, in: env)
+  #expect(AgentIntegrations.isInstalled(.copilot, helper: movedHelper, in: env))
+
+  // Uninstalling removes baby.json while preserving sibling user hook files.
+  try AgentIntegrations.uninstall(.copilot, in: env)
+  #expect(!FileManager.default.fileExists(atPath: babyHookURL.path))
+  #expect(try String(contentsOf: siblingHook, encoding: .utf8) == siblingContent)
+
+  // Unmanaged baby.json files (custom hook, boolean version, or invalid JSON) are never overwritten or deleted.
+  let unmanagedCases = [
+    #"{"version": 1, "hooks": {"agentStop": [{"type": "command", "bash": "echo troy"}]}}"#,
+    #"{"version": true, "hooks": {"agentStop": [{"type": "command", "bash": "/Applications/Baby.app/Contents/Helpers/baby hook release --agent copilot"}]}}"#,
+    "{ not valid json",
+  ]
+  for custom in unmanagedCases {
+    try Data(custom.utf8).write(to: babyHookURL)
+    #expect(throws: IntegrationError.self) {
+      try AgentIntegrations.install(.copilot, helper: helper, in: env)
+    }
+    try AgentIntegrations.uninstall(.copilot, in: env)
+    #expect(try String(contentsOf: babyHookURL, encoding: .utf8) == custom)
+  }
+
+  // COPILOT_HOME overrides the hooks directory.
+  let customHome = root.appending(path: "custom-copilot", directoryHint: .isDirectory)
+  let customEnv = AgentEnvironment(
+    homeDirectory: env.homeDirectory,
+    applicationsDirectory: env.applicationsDirectory,
+    systemBinaryDirectories: [],
+    environment: ["COPILOT_HOME": customHome.path])
+  let customURL = AgentIntegrations.configURL(for: .copilot, in: customEnv)
+  #expect(customURL == customHome.appending(components: "hooks", "baby.json"))
+  try AgentIntegrations.install(.copilot, helper: helper, in: customEnv)
+  #expect(AgentIntegrations.isInstalled(.copilot, helper: helper, in: customEnv))
+  try AgentIntegrations.uninstall(.copilot, in: customEnv)
+  #expect(!FileManager.default.fileExists(atPath: customURL.path))
 }

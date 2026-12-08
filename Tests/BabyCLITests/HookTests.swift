@@ -129,4 +129,32 @@ import Testing
         label: "Pi",
         seconds: HookConvention.defaultDurationSeconds,
         pid: 8080))
+
+  // Copilot CLI uses sessionId from stdin and formats the Copilot CLI label.
+  let copilotHold = hookRequest(
+    action: .hold,
+    options: HookOptions(agent: "copilot"),
+    payload: HookPayload(sessionID: "copilot-sess-1234567890", fullyIdle: nil),
+    resolvePID: { 6060 })
+  #expect(
+    copilotHold
+      == ControlRequest(
+        command: .hold,
+        id: "copilot-copilot-sess-1234567890",
+        label: "Copilot CLI (copilot-sess)",
+        seconds: HookConvention.defaultDurationSeconds,
+        pid: 6060))
+
+  let copilotRelease = hookRequest(
+    action: .release,
+    options: HookOptions(agent: "copilot"),
+    payload: HookPayload(sessionID: "copilot-sess-1234567890", fullyIdle: nil),
+    resolvePID: { 6060 })
+  #expect(
+    copilotRelease
+      == ControlRequest(command: .release, id: "copilot-copilot-sess-1234567890"))
+
+  #expect(Agent(identifier: "copilot") == .copilot)
+  #expect(Agent(identifier: "copilot-cli") == .copilot)
+  #expect(Agent(identifier: "github-copilot") == .copilot)
 }

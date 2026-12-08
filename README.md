@@ -30,7 +30,7 @@ light the screen. The icon is faded while only those leases are held.
 
 In Settings, **Integrate with available agents** installs lifecycle hooks or
 plugins for the coding agents detected on your Mac — **Antigravity**,
-**Claude Code**, **Codex**, **OpenCode**, and **Pi** — so your Mac stays awake
+**Claude Code**, **Codex**, **Copilot CLI**, **OpenCode**, and **Pi** — so your Mac stays awake
 while an agent is working and releases the lease as soon as the turn finishes.
 Turning it off removes only Baby's own hook entries and managed plugin files.
 

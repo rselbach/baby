@@ -5,6 +5,7 @@ public enum Agent: String, CaseIterable, Codable, Hashable, Identifiable, Sendab
   case antigravity
   case claude
   case codex
+  case copilot
   case opencode
   case pi
 
@@ -16,6 +17,7 @@ public enum Agent: String, CaseIterable, Codable, Hashable, Identifiable, Sendab
     case .antigravity: "Antigravity"
     case .claude: "Claude Code"
     case .codex: "Codex"
+    case .copilot: "Copilot CLI"
     case .opencode: "OpenCode"
     case .pi: "Pi"
     }
@@ -27,6 +29,7 @@ public enum Agent: String, CaseIterable, Codable, Hashable, Identifiable, Sendab
     case "antigravity", "agy": self = .antigravity
     case "claude", "claude-code": self = .claude
     case "codex": self = .codex
+    case "copilot", "copilot-cli", "github-copilot": self = .copilot
     case "opencode": self = .opencode
     case "pi": self = .pi
     default: return nil

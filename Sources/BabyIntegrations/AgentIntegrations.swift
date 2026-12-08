@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 /// Filesystem and environment view used to detect and configure coding agents.
@@ -28,6 +29,13 @@ public struct AgentEnvironment: Sendable {
       return URL(filePath: override)
     }
     return homeDirectory.appending(path: ".codex", directoryHint: .isDirectory)
+  }
+
+  var copilotHome: URL {
+    if let override = environment["COPILOT_HOME"], !override.isEmpty {
+      return URL(filePath: override)
+    }
+    return homeDirectory.appending(path: ".copilot", directoryHint: .isDirectory)
   }
 
   var claudeHome: URL {
@@ -135,6 +143,8 @@ public enum AgentIntegrations {
       env.claudeHome.appending(path: "settings.json")
     case .codex:
       env.codexHome.appending(path: "hooks.json")
+    case .copilot:
+      env.copilotHome.appending(components: "hooks", "baby.json")
     case .opencode:
       env.openCodeConfig.appending(components: "plugins", "baby.js")
     case .pi:
@@ -160,6 +170,9 @@ public enum AgentIntegrations {
       return files.fileExists(atPath: env.codexHome.path)
         || files.fileExists(atPath: env.applicationsDirectory.appending(path: "Codex.app").path)
         || env.binaryExists(["codex"])
+    case .copilot:
+      return files.fileExists(atPath: env.copilotHome.path)
+        || env.binaryExists(["copilot"])
     case .opencode:
       return files.fileExists(atPath: env.openCodeConfig.path)
         || files.fileExists(atPath: env.applicationsDirectory.appending(path: "OpenCode.app").path)
@@ -190,6 +203,8 @@ public enum AgentIntegrations {
         events: codexEvents,
         helper: helper)
         && isCodexFeatureEnabled(in: env)
+    case .copilot:
+      return isCopilotInstalled(helper: helper, in: env)
     case .opencode:
       return isDropInInstalled(
         at: configURL(for: .opencode, in: env),
@@ -241,6 +256,8 @@ public enum AgentIntegrations {
         events: codexEvents,
         helper: helper)
       try enableCodexHooksFeature(in: env)
+    case .copilot:
+      try installCopilot(helper: helper, in: env)
     case .opencode:
       try installDropIn(
         at: configURL(for: .opencode, in: env),
@@ -261,6 +278,8 @@ public enum AgentIntegrations {
       try uninstallMatcherHooks(at: configURL(for: .claude, in: env))
     case .codex:
       try uninstallMatcherHooks(at: configURL(for: .codex, in: env))
+    case .copilot:
+      try uninstallCopilot(in: env)
     case .opencode:
       try uninstallDropIn(at: configURL(for: .opencode, in: env))
     case .pi:
@@ -516,6 +535,99 @@ public enum AgentIntegrations {
   private static func uninstallDropIn(at url: URL) throws {
     guard FileManager.default.fileExists(atPath: url.path) else { return }
     guard ConfigFiles.isManagedFile(at: url) else { return }
+    try FileManager.default.removeItem(at: url)
+  }
+
+  // MARK: - Copilot CLI (~/.copilot/hooks/baby.json)
+
+  private static let copilotEvents: [(event: String, action: HookAction)] = [
+    ("userPromptSubmitted", .hold),
+    ("preToolUse", .hold),
+    ("agentStop", .release),
+    ("sessionEnd", .release),
+  ]
+
+  private static func isCopilotVersionOne(_ value: Any?) -> Bool {
+    guard let number = value as? NSNumber,
+      CFGetTypeID(number) != CFBooleanGetTypeID()
+    else {
+      return false
+    }
+    return Int(exactly: number.doubleValue) == 1
+  }
+
+  private static func isManagedCopilotHooksFile(at url: URL) -> Bool {
+    guard let root = try? ConfigFiles.readJSONObject(at: url),
+      Set(root.keys) == ["version", "hooks"],
+      isCopilotVersionOne(root["version"]),
+      let hooks = root["hooks"] as? [String: Any],
+      !hooks.isEmpty
+    else {
+      return false
+    }
+    for (_, value) in hooks {
+      guard let handlers = value as? [[String: Any]], !handlers.isEmpty else {
+        return false
+      }
+      for handler in handlers {
+        guard handler["type"] as? String == "command",
+          let bash = handler["bash"] as? String,
+          HookConvention.isBabyHookCommand(bash)
+        else {
+          return false
+        }
+      }
+    }
+    return true
+  }
+
+  private static func isCopilotInstalled(helper: URL, in env: AgentEnvironment) -> Bool {
+    let url = configURL(for: .copilot, in: env)
+    guard let root = try? ConfigFiles.readJSONObject(at: url),
+      isCopilotVersionOne(root["version"]),
+      let hooks = root["hooks"] as? [String: Any]
+    else {
+      return false
+    }
+    for (event, action) in copilotEvents {
+      let expected = HookConvention.shellCommand(helper: helper, action: action, agent: .copilot)
+      guard let handlers = hooks[event] as? [[String: Any]] else { return false }
+      let found = handlers.contains { handler in
+        handler["type"] as? String == "command" && handler["bash"] as? String == expected
+      }
+      if !found { return false }
+    }
+    return true
+  }
+
+  private static func installCopilot(helper: URL, in env: AgentEnvironment) throws {
+    let url = configURL(for: .copilot, in: env)
+    if FileManager.default.fileExists(atPath: url.path), !isManagedCopilotHooksFile(at: url) {
+      throw IntegrationError(
+        "\(url.path) already exists and isn't managed by Baby. Move it aside to install Baby's hooks."
+      )
+    }
+    var hooks: [String: Any] = [:]
+    for (event, action) in copilotEvents {
+      hooks[event] = [
+        [
+          "type": "command",
+          "bash": HookConvention.shellCommand(helper: helper, action: action, agent: .copilot),
+          "timeoutSec": 5,
+        ]
+      ]
+    }
+    let root: [String: Any] = [
+      "version": 1,
+      "hooks": hooks,
+    ]
+    try ConfigFiles.writeJSONObject(root, to: url)
+  }
+
+  private static func uninstallCopilot(in env: AgentEnvironment) throws {
+    let url = configURL(for: .copilot, in: env)
+    guard FileManager.default.fileExists(atPath: url.path) else { return }
+    guard isManagedCopilotHooksFile(at: url) else { return }
     try FileManager.default.removeItem(at: url)
   }
 }
