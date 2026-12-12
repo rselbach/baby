@@ -41,6 +41,7 @@ concurrency:
 
 jobs:
   release:
+    environment: release
     runs-on: xcode-27
     timeout-minutes: 60
     permissions:
