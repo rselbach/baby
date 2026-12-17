@@ -320,6 +320,178 @@ private func makeTempEnv() throws -> (root: URL, env: AgentEnvironment, helper: 
   }
 }
 
+@Test func openCodePluginSupportsV2SetupAndV1Server() throws {
+  let (root, env, _) = try makeTempEnv()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let logURL = root.appending(path: "calls.jsonl")
+  let fakeHelper = root.appending(components: "bin", "baby")
+  let helperScript = """
+    #!/bin/sh
+    body=$(cat)
+    printf '%s|%s\\n' "$*" "$body" >> "\(logURL.path)"
+    """
+  try Data(helperScript.utf8).write(to: fakeHelper)
+  try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeHelper.path)
+
+  // Stale V1 Baby-managed file is detected as outdated and upgraded in place.
+  let pluginURL = AgentIntegrations.configURL(for: .opencode, in: env)
+  try FileManager.default.createDirectory(
+    at: pluginURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+  let staleV1 = """
+    \(ConfigFiles.managedHeader)
+    export const BabyPlugin = async () => ({});
+    export default BabyPlugin;
+    """
+  try Data(staleV1.utf8).write(to: pluginURL)
+  #expect(!AgentIntegrations.isInstalled(.opencode, helper: fakeHelper, in: env))
+
+  try AgentIntegrations.install(.opencode, helper: fakeHelper, in: env)
+  #expect(AgentIntegrations.isInstalled(.opencode, helper: fakeHelper, in: env))
+
+  // Locate node to execute the generated ES module directly.
+  let nodeCandidates = [
+    "/opt/homebrew/bin/node",
+    "/usr/local/bin/node",
+    "/usr/bin/node",
+  ]
+  let envNode = ProcessInfo.processInfo.environment["PATH"]?
+    .split(separator: ":")
+    .map { "\(String($0))/node" } ?? []
+  guard
+    let nodePath = (envNode + nodeCandidates).first(where: {
+      FileManager.default.isExecutableFile(atPath: $0)
+    })
+  else {
+    Issue.record("node executable not found to verify OpenCode plugin module")
+    return
+  }
+
+  let mjsURL = root.appending(path: "baby-plugin.mjs")
+  try FileManager.default.copyItem(at: pluginURL, to: mjsURL)
+
+  let harnessURL = root.appending(path: "verify.mjs")
+  let harness = """
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+    import { pathToFileURL } from "node:url";
+
+    const mod = await import(pathToFileURL(process.argv[2]).href);
+    const logPath = process.argv[3];
+
+    assert.equal(typeof mod.default, "object");
+    assert.equal(mod.default.id, "baby");
+    assert.equal(typeof mod.default.setup, "function");
+    assert.equal(typeof mod.default.server, "function");
+    assert.equal(mod.BabyPlugin, mod.default.server);
+
+    const v2Events = [
+      { type: "session.status", data: { sessionID: "greendale-troy", status: { type: "busy" } } },
+      { type: "session.status", data: { sessionID: "greendale-troy", status: { type: "idle" } } },
+      { type: "session.execution.started", data: { sessionID: "greendale-abed" } },
+      { type: "session.execution.succeeded", data: { sessionID: "greendale-abed" } },
+      { type: "session.execution.started", data: { sessionID: "greendale-annie" } },
+      { type: "session.execution.failed", data: { sessionID: "greendale-annie" } },
+      { type: "session.execution.started", data: { sessionID: "greendale-britta" } },
+      { type: "session.execution.interrupted", data: { sessionID: "greendale-britta" } },
+      { type: "session.status", data: { sessionID: "greendale-jeff", status: { type: "retry" } } },
+      { type: "session.archived", data: { sessionID: "greendale-jeff" } },
+      { type: "session.execution.started", data: { sessionID: "greendale-shirley" } },
+    ];
+
+    let capturedSignal;
+    let resolveDone;
+    const allConsumed = new Promise((r) => { resolveDone = r; });
+
+    const cleanup = mod.default.setup({
+      event: {
+        subscribe({ signal }) {
+          capturedSignal = signal;
+          return {
+            async *[Symbol.asyncIterator]() {
+              for (const ev of v2Events) {
+                yield ev;
+              }
+              resolveDone();
+              await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+            },
+          };
+        },
+      },
+    });
+    assert.equal(typeof cleanup, "function");
+
+    await allConsumed;
+    // Allow microtasks from the final event iteration to finish before cleanup.
+    await new Promise((r) => setTimeout(r, 20));
+    cleanup();
+    assert.equal(capturedSignal.aborted, true);
+
+    // Verify V1 server() hook and dispose().
+    const v1 = await mod.default.server();
+    await v1.event({
+      event: { type: "session.status", properties: { sessionID: "greendale-pierce", status: { type: "busy" } } },
+    });
+    await v1.event({
+      event: { type: "session.error", properties: { sessionID: "greendale-pierce" } },
+    });
+    await v1.event({
+      event: { type: "session.status", properties: { sessionID: "greendale-chang", status: { type: "busy" } } },
+    });
+    await v1.dispose();
+
+    // Wait for detached helper spawns to append all 16 lines.
+    const expectedCount = 16;
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(logPath)) {
+        const lines = fs.readFileSync(logPath, "utf8").trim().split("\\n").filter(Boolean);
+        if (lines.length >= expectedCount) break;
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    """
+  try Data(harness.utf8).write(to: harnessURL)
+
+  let proc = Process()
+  proc.executableURL = URL(filePath: nodePath)
+  proc.arguments = [harnessURL.path, mjsURL.path, logURL.path]
+  let stderrPipe = Pipe()
+  proc.standardError = stderrPipe
+  try proc.run()
+  proc.waitUntilExit()
+  let stderr = String(decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+  #expect(proc.terminationStatus == 0, "node harness failed: \(stderr)")
+
+  let lines = try String(contentsOf: logURL, encoding: .utf8)
+    .split(separator: "\n")
+    .map(String.init)
+  let pairs = Set(lines.map { line -> String in
+    let parts = line.split(separator: "|", maxSplits: 1)
+    let action = parts[0].split(separator: " ").dropFirst().first.map(String.init) ?? ""
+    return "\(action)|\(parts.count > 1 ? String(parts[1]) : "")"
+  })
+  #expect(lines.count == 16)
+  #expect(pairs.contains(#"hold|{"session_id":"greendale-troy"}"#))
+  #expect(pairs.contains(#"release|{"session_id":"greendale-troy"}"#))
+  #expect(pairs.contains(#"hold|{"session_id":"greendale-abed"}"#))
+  #expect(pairs.contains(#"release|{"session_id":"greendale-abed"}"#))
+  #expect(pairs.contains(#"hold|{"session_id":"greendale-annie"}"#))
+  #expect(pairs.contains(#"release|{"session_id":"greendale-annie"}"#))
+  #expect(pairs.contains(#"hold|{"session_id":"greendale-britta"}"#))
+  #expect(pairs.contains(#"release|{"session_id":"greendale-britta"}"#))
+  #expect(pairs.contains(#"hold|{"session_id":"greendale-jeff"}"#))
+  #expect(pairs.contains(#"release|{"session_id":"greendale-jeff"}"#))
+  // Cleanup released the still-active session.
+  #expect(pairs.contains(#"hold|{"session_id":"greendale-shirley"}"#))
+  #expect(pairs.contains(#"release|{"session_id":"greendale-shirley"}"#))
+  // V1 events + dispose.
+  #expect(pairs.contains(#"hold|{"session_id":"greendale-pierce"}"#))
+  #expect(pairs.contains(#"release|{"session_id":"greendale-pierce"}"#))
+  #expect(pairs.contains(#"hold|{"session_id":"greendale-chang"}"#))
+  #expect(pairs.contains(#"release|{"session_id":"greendale-chang"}"#))
+}
+
 @Test func preservesDotfilesSymlinkWhenUpdatingConfig() throws {
   let (root, env, helper) = try makeTempEnv()
   defer { try? FileManager.default.removeItem(at: root) }
