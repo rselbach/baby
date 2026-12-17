@@ -29,11 +29,18 @@ public final class ControlServer: Sendable {
     let lock = open(path + ".lock", O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
     guard lock >= 0 else { throw ControlError.system("open", errno) }
     var started = false
-    defer { if !started { close(lock) } }
+    var locked = false
+    defer {
+      if !started {
+        if locked { flock(lock, LOCK_UN) }
+        close(lock)
+      }
+    }
     guard flock(lock, LOCK_EX | LOCK_NB) == 0 else {
       if errno == EWOULDBLOCK { throw ControlError.alreadyRunning }
       throw ControlError.system("flock", errno)
     }
+    locked = true
     let fd = try makeSocket()
     defer { if !started { close(fd) } }
     let inode = try Self.listen(fd, at: path)
@@ -47,6 +54,7 @@ public final class ControlServer: Sendable {
       var info = stat()
       if lstat(path, &info) == 0, info.st_ino == inode { unlink(path) }
       close(fd)
+      flock(lock, LOCK_UN)
       close(lock)
       stopped.leave()
     }

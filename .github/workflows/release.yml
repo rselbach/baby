@@ -49,6 +49,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
 
       - name: Validate required secrets
         env:
@@ -89,45 +91,34 @@ jobs:
             echo "::error::tag ${GITHUB_REF_NAME} has no build number" >&2
             exit 1
           fi
-          echo "version=${version}" >>"${GITHUB_OUTPUT}"
-          echo "build=${build}" >>"${GITHUB_OUTPUT}"
+          xcode_ver="$(xcodebuild -version | awk '/^Xcode /{v=$2} /^Build version /{b=$3} END{print v "-" b}')"
+          swift_ver="$(swift --version | head -n 1 | shasum -a 256 | awk '{print substr($1, 1, 12)}')"
+          python_ver="$(python3 --version | awk '{print $2}')"
+          {
+            echo "version=${version}"
+            echo "build=${build}"
+            echo "toolchain=${xcode_ver}-${swift_ver}"
+            echo "python=${python_ver}"
+          } >>"${GITHUB_OUTPUT}"
 
-      - name: Test
-        run: swift test
-
-      - name: Fetch live feed
-        id: live
-        run: |
-          url="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/update.json"
-          code="$(curl -sSL -H 'Cache-Control: no-cache' -o "${RUNNER_TEMP}/live.json" \
-            -w '%{http_code}' "${url}")"
-          case "${code}" in
-            200) echo "path=${RUNNER_TEMP}/live.json" >>"${GITHUB_OUTPUT}" ;;
-            404) rm -f "${RUNNER_TEMP}/live.json" ;;
-            *)
-              echo "::error::fetching ${url} failed with HTTP ${code}" >&2
-              exit 1
-              ;;
-          esac
-
-      # install Python packaging dependencies before importing signing keys
-      - name: Set up uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+      - name: Cache Swift build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          enable-cache: false
+          path: .build
+          key: ${{ runner.os }}-swift-native-${{ steps.version.outputs.toolchain }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-swift-native-${{ steps.version.outputs.toolchain }}-
 
-      - name: Install DMG packaging tools
-        id: dmgbuild
-        run: |
-          venv="${RUNNER_TEMP}/dmgbuild"
-          uv venv "${venv}"
-          uv pip install --python "${venv}" --require-hashes --no-deps \
-            -r Resources/DMG/requirements.txt
-          echo "bin=${venv}/bin/dmgbuild" >>"${GITHUB_OUTPUT}"
+      - name: Cache DMG packaging tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/dmgbuild
+          key: ${{ runner.os }}-dmgbuild-${{ steps.version.outputs.python }}-${{ hashFiles('Resources/DMG/requirements.txt') }}
 
-      # if an earlier attempt already published assets for this tag, verify and
-      # reuse them instead of rebuilding new signatures with different hashes
-      - name: Check existing release assets
+      # overlap feed fetch, dmgbuild venv setup (if uncached), timestamp
+      # restoration, and checking GitHub Releases before importing signing keys;
+      # only build baby-update-tool here when an existing asset needs verifying
+      - name: Prepare and check existing release
         id: existing
         env:
           GH_TOKEN: ${{ github.token }}
@@ -147,65 +138,124 @@ jobs:
           }
           trap cleanup EXIT
 
-          verify_app() {
-            local app="$1"
-            build/baby-update-tool verify-app "${app}" \
-              --version "${VERSION}" --build "${BUILD}"
-            xcrun stapler validate "${app}"
-            spctl --assess --type execute --verbose=2 "${app}"
-          }
-
-          swift build -c release --product baby-update-tool
-          bin_dir="$(swift build -c release --show-bin-path)"
-          mkdir -p build
-          cp "${bin_dir}/baby-update-tool" build/baby-update-tool
-
           zip="Baby-${VERSION}-macos-arm64.zip"
           dmg="Baby-${VERSION}-macos-arm64.dmg"
           existing_dir="${RUNNER_TEMP}/existing-release"
+          dmgbuild_venv="${RUNNER_TEMP}/dmgbuild"
+          live_url="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/update.json"
           mkdir -p "${existing_dir}"
-          gh release download "${GITHUB_REF_NAME}" --dir "${existing_dir}" \
-            --pattern "${zip}" --pattern "${dmg}" 2>/dev/null || true
 
-          has_zip="false"
-          if [[ -f "${existing_dir}/${zip}" ]]; then
-            unpacked="${RUNNER_TEMP}/existing-unpacked"
-            mkdir -p "${unpacked}"
-            ditto -x -k "${existing_dir}/${zip}" "${unpacked}"
-            verify_app "${unpacked}/Baby.app"
-            rm -rf "${unpacked}"
-            has_zip="true"
+          scripts/restore-git-mtimes.sh &
+          mtime_pid=$!
+
+          (
+            code="$(curl -sSL -H 'Cache-Control: no-cache' -o "${RUNNER_TEMP}/live.json" \
+              -w '%{http_code}' "${live_url}")"
+            printf '%s\n' "${code}" >"${RUNNER_TEMP}/live.code"
+          ) &
+          live_pid=$!
+
+          (
+            gh release download "${GITHUB_REF_NAME}" --dir "${existing_dir}" \
+              --pattern "${zip}" --pattern "${dmg}" 2>/dev/null || true
+          ) &
+          dl_pid=$!
+
+          dmgbuild_pid=""
+          if [[ ! -x "${dmgbuild_venv}/bin/dmgbuild" ]]; then
+            (
+              python3 -m venv "${dmgbuild_venv}"
+              "${dmgbuild_venv}/bin/python" -m pip install \
+                --disable-pip-version-check --quiet --require-hashes --no-deps \
+                -r Resources/DMG/requirements.txt
+            ) &
+            dmgbuild_pid=$!
           fi
 
+          prep_rc=0
+          wait "${mtime_pid}" || prep_rc=$?
+          wait "${live_pid}" || prep_rc=$?
+          wait "${dl_pid}" || prep_rc=$?
+          if [[ -n "${dmgbuild_pid}" ]]; then
+            wait "${dmgbuild_pid}" || prep_rc=$?
+          fi
+          if (( prep_rc != 0 )); then
+            exit "${prep_rc}"
+          fi
+
+          code="$(cat "${RUNNER_TEMP}/live.code")"
+          live_path=""
+          case "${code}" in
+            200) live_path="${RUNNER_TEMP}/live.json" ;;
+            404) rm -f "${RUNNER_TEMP}/live.json" ;;
+            *)
+              echo "::error::fetching ${live_url} failed with HTTP ${code}" >&2
+              exit 1
+              ;;
+          esac
+
+          verify_app() {
+            local app="$1"
+            local require_staple="$2"
+            build/baby-update-tool verify-app "${app}" \
+              --version "${VERSION}" --build "${BUILD}"
+            if [[ "${require_staple}" == "true" ]]; then
+              xcrun stapler validate "${app}"
+            fi
+            spctl --assess --type execute --verbose=2 "${app}"
+          }
+
+          has_zip="false"
           has_dmg="false"
-          if [[ -f "${existing_dir}/${dmg}" ]]; then
-            dmg_requirement='anchor apple generic'
-            dmg_requirement+=' and certificate 1[field.1.2.840.113635.100.6.2.6] exists'
-            dmg_requirement+=' and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
-            dmg_requirement+=' and certificate leaf[subject.OU] = "LS8YD2TR79"'
-            dmg_requirement+=' and notarized'
-            codesign --verify --strict "-R=${dmg_requirement}" \
-              "${existing_dir}/${dmg}"
-            xcrun stapler validate "${existing_dir}/${dmg}"
-            hdiutil verify "${existing_dir}/${dmg}"
-            mount_dir="$(mktemp -d "${RUNNER_TEMP}/existing-dmg.XXXXXX")"
-            hdiutil attach -nobrowse -readonly -mountpoint "${mount_dir}" \
-              "${existing_dir}/${dmg}" </dev/null >/dev/null
-            verify_app "${mount_dir}/Baby.app"
-            hdiutil detach "${mount_dir}" >/dev/null 2>&1 \
-              || hdiutil detach -force "${mount_dir}" >/dev/null
-            rmdir "${mount_dir}"
-            mount_dir=""
-            has_dmg="true"
+          if [[ -f "${existing_dir}/${zip}" || -f "${existing_dir}/${dmg}" ]]; then
+            swift build -c release --build-system native --product baby-update-tool
+            bin_dir="$(swift build -c release --build-system native --show-bin-path)"
+            mkdir -p build
+            cp "${bin_dir}/baby-update-tool" build/baby-update-tool
+
+            if [[ -f "${existing_dir}/${zip}" ]]; then
+              unpacked="${RUNNER_TEMP}/existing-unpacked"
+              mkdir -p "${unpacked}"
+              ditto -x -k "${existing_dir}/${zip}" "${unpacked}"
+              verify_app "${unpacked}/Baby.app" "true"
+              rm -rf "${unpacked}"
+              has_zip="true"
+            fi
+
+            if [[ -f "${existing_dir}/${dmg}" ]]; then
+              dmg_requirement='anchor apple generic'
+              dmg_requirement+=' and certificate 1[field.1.2.840.113635.100.6.2.6] exists'
+              dmg_requirement+=' and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+              dmg_requirement+=' and certificate leaf[subject.OU] = "LS8YD2TR79"'
+              dmg_requirement+=' and notarized'
+              codesign --verify --strict "-R=${dmg_requirement}" \
+                "${existing_dir}/${dmg}"
+              xcrun stapler validate "${existing_dir}/${dmg}"
+              hdiutil verify "${existing_dir}/${dmg}"
+              mount_dir="$(mktemp -d "${RUNNER_TEMP}/existing-dmg.XXXXXX")"
+              hdiutil attach -nobrowse -readonly -mountpoint "${mount_dir}" \
+                "${existing_dir}/${dmg}" </dev/null >/dev/null
+              verify_app "${mount_dir}/Baby.app" "false"
+              hdiutil detach "${mount_dir}" >/dev/null 2>&1 \
+                || hdiutil detach -force "${mount_dir}" >/dev/null
+              rmdir "${mount_dir}"
+              mount_dir=""
+              has_dmg="true"
+            fi
           fi
 
           if [[ "${has_zip}" == "true" && "${has_dmg}" == "true" ]]; then
             cp "${existing_dir}/${zip}" "build/${zip}"
             cp "${existing_dir}/${dmg}" "build/${dmg}"
-            echo "complete=true" >>"${GITHUB_OUTPUT}"
+            {
+              echo "complete=true"
+              echo "live_path=${live_path}"
+            } >>"${GITHUB_OUTPUT}"
           else
             {
               echo "complete=false"
+              echo "live_path=${live_path}"
+              echo "dmgbuild_bin=${dmgbuild_venv}/bin/dmgbuild"
               echo "zip_path=${existing_dir}/${zip}"
               echo "has_zip=${has_zip}"
               echo "dmg_path=${existing_dir}/${dmg}"
@@ -235,12 +285,13 @@ jobs:
             -s -k "${keychain_password}" "${keychain_path}"
           security list-keychains -d user -s "${keychain_path}" login.keychain-db
 
-      - name: Build, sign, notarize, and package
+      - name: Build, sign, notarize, package, and test
         if: steps.existing.outputs.complete != 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
           BUILD: ${{ steps.version.outputs.build }}
-          DMGBUILD: ${{ steps.dmgbuild.outputs.bin }}
+          DMGBUILD: ${{ steps.existing.outputs.dmgbuild_bin }}
+          SWIFT_BUILD_SYSTEM: native
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
@@ -249,11 +300,11 @@ jobs:
           HAS_EXISTING_DMG: ${{ steps.existing.outputs.has_dmg }}
           EXISTING_DMG: ${{ steps.existing.outputs.dmg_path }}
         run: |
-          ./release.sh
+          ./release.sh --run-tests
           # on a partial-upload rerun where only one asset was published, keep
-          # the already-verified asset because overwrite_files is false; the
-          # missing asset is freshly signed for the same tag, so ZIP and DMG
-          # may carry different Baby.app signing timestamps
+          # the already-verified asset because existing assets must not be
+          # overwritten; the missing asset is freshly signed for the same tag,
+          # so ZIP and DMG may carry different Baby.app signing timestamps
           if [[ "${HAS_EXISTING_ZIP}" == "true" ]]; then
             cp "${EXISTING_ZIP}" "build/Baby-${VERSION}-macos-arm64.zip"
           fi
@@ -261,13 +312,17 @@ jobs:
             cp "${EXISTING_DMG}" "build/Baby-${VERSION}-macos-arm64.dmg"
           fi
 
+      - name: Test reused release
+        if: steps.existing.outputs.complete == 'true'
+        run: swift test --build-system native
+
       - name: Sign the update feed
         env:
           VERSION: ${{ steps.version.outputs.version }}
           BUILD: ${{ steps.version.outputs.build }}
           LEGACY_SIGNING_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
           FEED_SIGNING_KEY: ${{ secrets.BABY_FEED_SIGNING_KEY }}
-          LIVE_FEED: ${{ steps.live.outputs.path }}
+          LIVE_FEED: ${{ steps.existing.outputs.live_path }}
         run: |
           zip="Baby-${VERSION}-macos-arm64.zip"
           dmg="Baby-${VERSION}-macos-arm64.dmg"
@@ -291,17 +346,31 @@ jobs:
             build/baby-update-tool verify-feed _site/update.json --after "${LIVE_FEED}"
           fi
 
-      - name: Create GitHub release
+      - name: Publish GitHub release
         if: steps.existing.outputs.complete != 'true'
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          # a rerun must not change bytes an installed client already trusts
-          overwrite_files: false
-          fail_on_unmatched_files: true
-          generate_release_notes: true
-          files: |
-            build/Baby-${{ steps.version.outputs.version }}-macos-arm64.zip
-            build/Baby-${{ steps.version.outputs.version }}-macos-arm64.dmg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          HAS_EXISTING_ZIP: ${{ steps.existing.outputs.has_zip }}
+          HAS_EXISTING_DMG: ${{ steps.existing.outputs.has_dmg }}
+        run: |
+          zip="build/Baby-${VERSION}-macos-arm64.zip"
+          dmg="build/Baby-${VERSION}-macos-arm64.dmg"
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            assets=()
+            if [[ "${HAS_EXISTING_ZIP}" != "true" ]]; then
+              assets+=("${zip}")
+            fi
+            if [[ "${HAS_EXISTING_DMG}" != "true" ]]; then
+              assets+=("${dmg}")
+            fi
+            if (( ${#assets[@]} > 0 )); then
+              gh release upload "${GITHUB_REF_NAME}" "${assets[@]}"
+            fi
+          else
+            gh release create "${GITHUB_REF_NAME}" "${zip}" "${dmg}" \
+              --title "${GITHUB_REF_NAME}" --generate-notes
+          fi
 
       # the feed goes live only once the published artifacts match the feed,
       # fetched through the app's own transport and URL policy
@@ -309,7 +378,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           BUILD: ${{ steps.version.outputs.build }}
-          LIVE_FEED: ${{ steps.live.outputs.path }}
+          LIVE_FEED: ${{ steps.existing.outputs.live_path }}
         run: |
           after_args=()
           if [[ -n "${LIVE_FEED}" ]]; then
@@ -332,6 +401,13 @@ jobs:
         with:
           path: _site
 
+      - name: Upload feed succession check
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: feed-check
+          path: scripts/check-feed-succession.py
+          if-no-files-found: error
+
       - name: Delete temporary keychain
         if: always()
         run: |
@@ -351,13 +427,15 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: github-pages
           path: published
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: feed-check
+          path: check
 
       # refuse to overwrite a newer live feed when an older run is redeployed
       - name: Check live feed monotonicity
@@ -375,7 +453,7 @@ jobs:
               exit 1
               ;;
           esac
-          python3 scripts/check-feed-succession.py current.json feed/update.json
+          python3 check/check-feed-succession.py current.json feed/update.json
 
       - name: Deploy to GitHub Pages
         id: deployment

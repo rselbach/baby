@@ -320,7 +320,7 @@ private func makeTempEnv() throws -> (root: URL, env: AgentEnvironment, helper: 
   }
 }
 
-@Test func openCodePluginSupportsV2SetupAndV1Server() throws {
+@Test func openCodePluginSupportsV2SetupAndV1Server() async throws {
   let (root, env, _) = try makeTempEnv()
   defer { try? FileManager.default.removeItem(at: root) }
 
@@ -453,15 +453,31 @@ private func makeTempEnv() throws -> (root: URL, env: AgentEnvironment, helper: 
     """
   try Data(harness.utf8).write(to: harnessURL)
 
+  let stderrURL = root.appending(path: "stderr.txt")
+  try Data().write(to: stderrURL)
+  let stderrHandle = try FileHandle(forWritingTo: stderrURL)
+  defer { try? stderrHandle.close() }
+
   let proc = Process()
   proc.executableURL = URL(filePath: nodePath)
   proc.arguments = [harnessURL.path, mjsURL.path, logURL.path]
-  let stderrPipe = Pipe()
-  proc.standardError = stderrPipe
-  try proc.run()
-  proc.waitUntilExit()
-  let stderr = String(decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-  #expect(proc.terminationStatus == 0, "node harness failed: \(stderr)")
+  proc.standardInput = FileHandle.nullDevice
+  proc.standardOutput = FileHandle.nullDevice
+  proc.standardError = stderrHandle
+  let exitStatus = try await withCheckedThrowingContinuation { continuation in
+    proc.terminationHandler = { finished in
+      continuation.resume(returning: finished.terminationStatus)
+    }
+    do {
+      try proc.run()
+    } catch {
+      proc.terminationHandler = nil
+      continuation.resume(throwing: error)
+    }
+  }
+  try? stderrHandle.close()
+  let stderr = String(decoding: try Data(contentsOf: stderrURL), as: UTF8.self)
+  #expect(exitStatus == 0, "node harness failed: \(stderr)")
 
   let lines = try String(contentsOf: logURL, encoding: .utf8)
     .split(separator: "\n")

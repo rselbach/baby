@@ -13,7 +13,7 @@ private func makeSignedBundle(
   executable: String = "Baby",
   minimumOS: String = "14.0",
   signIdentifier: String = UpdateConfig.bundleIdentifier
-) throws -> URL {
+) async throws -> URL {
   let app = folder.appending(path: "Baby.app", directoryHint: .isDirectory)
   let macOS = app.appending(components: "Contents", "MacOS")
   try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
@@ -32,16 +32,10 @@ private func makeSignedBundle(
   let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
   try data.write(to: app.appending(components: "Contents", "Info.plist"))
 
-  let codesign = Process()
-  codesign.executableURL = URL(filePath: "/usr/bin/codesign")
-  codesign.arguments = [
-    "--force", "--sign", "-", "--identifier", signIdentifier, "--timestamp=none", app.path,
-  ]
-  codesign.standardOutput = FileHandle.nullDevice
-  codesign.standardError = FileHandle.nullDevice
-  try codesign.run()
-  codesign.waitUntilExit()
-  #expect(codesign.terminationStatus == 0)
+  let codesign = try await runProcess(
+    "/usr/bin/codesign",
+    ["--force", "--sign", "-", "--identifier", signIdentifier, "--timestamp=none", app.path])
+  #expect(codesign.status == 0)
   return app
 }
 
@@ -55,7 +49,7 @@ private func expectedRelease(version: String = "1.2.0", build: Int = 7) -> Relea
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { Installer.remove(root) }
 
-  let app = try makeSignedBundle(in: root)
+  let app = try await makeSignedBundle(in: root)
   try await BundleCheck.verify(
     app: app, release: expectedRelease(), os: OSVersion("14.5")!,
     requirement: adHocRequirement)
@@ -67,7 +61,7 @@ private func expectedRelease(version: String = "1.2.0", build: Int = 7) -> Relea
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { Installer.remove(root) }
 
-  let real = try makeSignedBundle(in: root)
+  let real = try await makeSignedBundle(in: root)
   let link = root.appending(path: "Link.app")
   try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
 
@@ -89,7 +83,7 @@ private func expectedRelease(version: String = "1.2.0", build: Int = 7) -> Relea
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { Installer.remove(root) }
 
-  let wrongID = try makeSignedBundle(
+  let wrongID = try await makeSignedBundle(
     in: root.appending(path: "id"), bundleIdentifier: "com.example.other")
   await #expect(throws: BundleCheckError.mismatch("bundle identifier")) {
     try await BundleCheck.verify(
@@ -97,7 +91,7 @@ private func expectedRelease(version: String = "1.2.0", build: Int = 7) -> Relea
       requirement: adHocRequirement)
   }
 
-  let wrongVersion = try makeSignedBundle(
+  let wrongVersion = try await makeSignedBundle(
     in: root.appending(path: "ver"), version: "9.9.9")
   await #expect(throws: BundleCheckError.mismatch("version")) {
     try await BundleCheck.verify(
@@ -105,14 +99,14 @@ private func expectedRelease(version: String = "1.2.0", build: Int = 7) -> Relea
       requirement: adHocRequirement)
   }
 
-  let wrongBuild = try makeSignedBundle(in: root.appending(path: "bld"), build: "99")
+  let wrongBuild = try await makeSignedBundle(in: root.appending(path: "bld"), build: "99")
   await #expect(throws: BundleCheckError.mismatch("build")) {
     try await BundleCheck.verify(
       app: wrongBuild, release: expectedRelease(), os: OSVersion("14.5")!,
       requirement: adHocRequirement)
   }
 
-  let dotExec = try makeSignedBundle(
+  let dotExec = try await makeSignedBundle(
     in: root.appending(path: "exec"), executable: ".Baby")
   await #expect(throws: BundleCheckError.mismatch("executable")) {
     try await BundleCheck.verify(
@@ -120,7 +114,7 @@ private func expectedRelease(version: String = "1.2.0", build: Int = 7) -> Relea
       requirement: adHocRequirement)
   }
 
-  let newerOS = try makeSignedBundle(
+  let newerOS = try await makeSignedBundle(
     in: root.appending(path: "os"), minimumOS: "15.2")
   await #expect(throws: BundleCheckError.requiresNewerOS("15.2")) {
     try await BundleCheck.verify(
@@ -135,7 +129,7 @@ private func expectedRelease(version: String = "1.2.0", build: Int = 7) -> Relea
   try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
   defer { Installer.remove(root) }
 
-  let app = try makeSignedBundle(in: root)
+  let app = try await makeSignedBundle(in: root)
   try Data("unsealed".utf8).write(
     to: app.appending(components: "Contents", "MacOS", "extra"))
 

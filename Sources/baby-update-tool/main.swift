@@ -210,9 +210,17 @@ func verifyFeed(_ args: Arguments) async throws {
     .appending(path: "baby-update-tool-\(UUID().uuidString)")
   try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
   defer { try? FileManager.default.removeItem(at: folder) }
-  for artifact in release.artifacts {
-    try await transport.download(artifact, to: folder.appending(path: "artifact"))
-    print("downloaded and verified \(artifact.url)")
+  try await withThrowingTaskGroup(of: String.self) { group in
+    for (index, artifact) in release.artifacts.enumerated() {
+      let destination = folder.appending(path: "artifact-\(index)")
+      group.addTask {
+        try await transport.download(artifact, to: destination)
+        return artifact.url
+      }
+    }
+    for try await url in group {
+      print("downloaded and verified \(url)")
+    }
   }
 }
 

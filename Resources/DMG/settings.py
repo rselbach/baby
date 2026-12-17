@@ -3,7 +3,7 @@
 files = [defines["app"]]
 symlinks = {"Applications": "/Applications"}
 background = defines["background"]
-format = "UDZO"
+format = "ULFO"
 filesystem = "HFS+"
 
 window_rect = ((200, 160), (768, 544))

@@ -31,17 +31,18 @@ signing_identity() {
   echo "-"
 }
 
-# build_binary builds a product and records the real SDK version: SwiftPM
-# otherwise records the deployment target as the SDK, and newer macOS would
-# run Baby in compatibility mode. Kept out of command substitutions, which
-# would ignore a failed build.
-build_binary() {
-  local product="$1"
+# build_binaries builds all package executables and records the real SDK
+# version: SwiftPM otherwise records the deployment target as the SDK, and
+# newer macOS would run Baby in compatibility mode. Kept out of command
+# substitutions, which would ignore a failed build.
+build_binaries() {
+  local build_system="$1"
   local minimum
   local sdk
   minimum="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${PLIST}")"
   sdk="$(xcrun --sdk macosx --show-sdk-version)"
-  swift build -c release --package-path "${ROOT}" --arch arm64 --product "${product}" \
+  swift build -c release --build-system "${build_system}" \
+    --package-path "${ROOT}" --arch arm64 \
     -Xlinker -platform_version -Xlinker macos \
     -Xlinker "${minimum}" -Xlinker "${sdk}"
 }
@@ -100,13 +101,20 @@ sign() {
 make_icon() {
   local iconset="${ROOT}/build/AppIcon.iconset"
   local size
+  local pids=()
   rm -rf "${iconset}"
   mkdir -p "${iconset}"
   for size in 16 32 128 256 512; do
     sips -z "${size}" "${size}" "${ROOT}/baby.png" \
-      --out "${iconset}/icon_${size}x${size}.png" >/dev/null
+      --out "${iconset}/icon_${size}x${size}.png" >/dev/null &
+    pids+=("$!")
     sips -z $((size * 2)) $((size * 2)) "${ROOT}/baby.png" \
-      --out "${iconset}/icon_${size}x${size}@2x.png" >/dev/null
+      --out "${iconset}/icon_${size}x${size}@2x.png" >/dev/null &
+    pids+=("$!")
+  done
+  local pid
+  for pid in "${pids[@]}"; do
+    wait "${pid}"
   done
   iconutil -c icns "${iconset}" -o "${APP}/Contents/Resources/AppIcon.icns"
   rm -rf "${iconset}"
@@ -115,11 +123,18 @@ make_icon() {
 # make_status_images scales the menu bar artwork to 18pt at 1x and 2x.
 make_status_images() {
   local name
+  local pids=()
   for name in baby-on baby-off; do
     sips -z 18 18 "${ROOT}/${name}.png" \
-      --out "${APP}/Contents/Resources/${name}.png" >/dev/null
+      --out "${APP}/Contents/Resources/${name}.png" >/dev/null &
+    pids+=("$!")
     sips -z 36 36 "${ROOT}/${name}.png" \
-      --out "${APP}/Contents/Resources/${name}@2x.png" >/dev/null
+      --out "${APP}/Contents/Resources/${name}@2x.png" >/dev/null &
+    pids+=("$!")
+  done
+  local pid
+  for pid in "${pids[@]}"; do
+    wait "${pid}"
   done
 }
 
@@ -128,23 +143,43 @@ main() {
     echo "error: VERSION must contain one to three numeric 64-bit components" >&2
     exit 1
   fi
-  build_binary Baby
-  build_binary BabyCLI
-  local bin_dir
-  bin_dir="$(swift build -c release --package-path "${ROOT}" --arch arm64 \
-    --show-bin-path)"
+  local build_system="${SWIFT_BUILD_SYSTEM:-native}"
+  case "${build_system}" in
+    native|swiftbuild) ;;
+    *)
+      echo "error: SWIFT_BUILD_SYSTEM must be native or swiftbuild" >&2
+      exit 1
+      ;;
+  esac
 
   rm -rf "${APP}"
   mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Helpers" \
     "${APP}/Contents/Resources"
+
+  make_icon &
+  local icon_pid=$!
+  make_status_images &
+  local status_pid=$!
+
+  local build_status=0
+  build_binaries "${build_system}" || build_status=$?
+  wait "${icon_pid}"
+  wait "${status_pid}"
+  if (( build_status != 0 )); then
+    exit "${build_status}"
+  fi
+
+  local bin_dir
+  bin_dir="$(swift build -c release --build-system "${build_system}" \
+    --package-path "${ROOT}" --arch arm64 --show-bin-path)"
+
   cp "${bin_dir}/Baby" "${APP}/Contents/MacOS/Baby"
   # not in MacOS, where "baby" would collide with "Baby" on
   # case-insensitive volumes
   cp "${bin_dir}/BabyCLI" "${APP}/Contents/Helpers/baby"
+  cp "${bin_dir}/baby-update-tool" "${ROOT}/build/baby-update-tool"
   cp "${PLIST}" "${APP}/Contents/Info.plist"
   stamp_version "${APP}/Contents/Info.plist"
-  make_icon
-  make_status_images
   local identity
   identity="$(signing_identity)"
   sign "${identity}"

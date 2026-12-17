@@ -36,11 +36,11 @@ private func send(_ request: ControlRequest, to url: URL) async throws -> Contro
 private func sendRaw(_ bytes: String, to url: URL) async throws -> String {
   try await onOwnThread {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    #expect(fd >= 0)
+    try #require(fd >= 0)
     defer { close(fd) }
     try configure(fd, timeout: 5)
     let status = try withAddress(url.path) { connect(fd, $0, $1) }
-    #expect(status == 0)
+    try #require(status == 0)
     try writeMessage(fd, Data(bytes.utf8))
     return String(decoding: try readMessage(fd), as: UTF8.self)
   }
@@ -49,10 +49,15 @@ private func sendRaw(_ bytes: String, to url: URL) async throws -> String {
 // connectIdle opens a connection that never sends a request.
 private func connectIdle(to url: URL) throws -> Int32 {
   let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-  #expect(fd >= 0)
-  let status = try withAddress(url.path) { connect(fd, $0, $1) }
-  #expect(status == 0)
-  return fd
+  try #require(fd >= 0)
+  do {
+    let status = try withAddress(url.path) { connect(fd, $0, $1) }
+    try #require(status == 0)
+    return fd
+  } catch {
+    close(fd)
+    throw error
+  }
 }
 
 @MainActor
@@ -111,14 +116,19 @@ func rejectsNonPositiveMaximumConnections(limit: Int) async {
   try await withSocketURL { url in
     let server = try ControlServer(url: url, maximumConnections: 2) { _ in ControlResponse() }
     defer { server.stop() }
+    var idle: [Int32] = []
+    defer { idle.forEach { close($0) } }
     // connections are accepted in order, so these two hold both slots
-    let idle = try (0..<2).map { _ in try connectIdle(to: url) }
+    for _ in 0..<2 {
+      idle.append(try connectIdle(to: url))
+    }
     await #expect(throws: ControlError.busy) {
       try await send(ControlRequest(command: .status), to: url)
     }
 
     // the slots free up as the idle connections close
     idle.forEach { close($0) }
+    idle.removeAll()
     var response: ControlResponse?
     for _ in 0..<50 where response == nil {
       try await Task.sleep(for: .milliseconds(100))

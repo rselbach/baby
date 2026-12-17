@@ -15,27 +15,6 @@ private struct PackagedRelease: Sendable {
   let zip: Data
 }
 
-private func runProcess(_ executable: String, _ arguments: [String]) async throws -> (
-  status: Int32, pid: Int32
-) {
-  let process = Process()
-  process.executableURL = URL(filePath: executable)
-  process.arguments = arguments
-  process.standardOutput = FileHandle.nullDevice
-  process.standardError = FileHandle.nullDevice
-  return try await withCheckedThrowingContinuation { continuation in
-    process.terminationHandler = { finished in
-      continuation.resume(returning: (finished.terminationStatus, finished.processIdentifier))
-    }
-    do {
-      try process.run()
-    } catch {
-      process.terminationHandler = nil
-      continuation.resume(throwing: error)
-    }
-  }
-}
-
 @concurrent
 private func buildAppBundle(at app: URL, version: String, build: Int, minimumOS: String = "14.0")
   async throws
@@ -462,7 +441,7 @@ func preservesStagedUpdateWhenNewerReleaseCannotBeInstalled(launchArguments: [St
   #expect(!relaunched.withLock { $0 })
 }
 
-@Test func updateToolValidatesFlagsAndFeedMonotonicity() throws {
+@Test func updateToolValidatesFlagsAndFeedMonotonicity() async throws {
   let binDir = URL(filePath: CommandLine.arguments[0]).deletingLastPathComponent()
   var tool = binDir.appending(path: "baby-update-tool")
   if !FileManager.default.isExecutableFile(atPath: tool.path) {
@@ -471,59 +450,48 @@ func preservesStagedUpdateWhenNewerReleaseCannotBeInstalled(launchArguments: [St
   }
   #expect(FileManager.default.isExecutableFile(atPath: tool.path))
 
-  func runTool(_ arguments: [String]) throws -> (Int32, String) {
-    let proc = Process()
-    proc.executableURL = tool
-    proc.arguments = arguments
-    let errPipe = Pipe()
-    proc.standardError = errPipe
-    proc.standardOutput = FileHandle.nullDevice
-    try proc.run()
-    proc.waitUntilExit()
-    let errText = String(
-      decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-    return (proc.terminationStatus, errText)
+  let root = FileManager.default.temporaryDirectory.appending(path: "tool-\(UUID())")
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  defer { Installer.remove(root) }
+
+  func runTool(_ arguments: [String], stdin: Data? = nil) async throws -> (Int32, String) {
+    let errURL = root.appending(path: "err-\(UUID()).txt")
+    var inURL: URL?
+    if let stdin {
+      let url = root.appending(path: "in-\(UUID()).txt")
+      try stdin.write(to: url)
+      inURL = url
+    }
+    let result = try await runProcess(tool.path, arguments, stdinURL: inURL, stderrURL: errURL)
+    let errText = String(decoding: try Data(contentsOf: errURL), as: UTF8.self)
+    return (result.status, errText)
   }
 
-  let (status, errText) = try runTool([
+  let (status, errText) = try await runTool([
     "verify-feed", "/tmp/nonexistent.json", "--verison", "1.2.0",
   ])
   #expect(status != 0)
   #expect(errText.contains("unknown option --verison"))
 
   // generate-key writes a seed only its owner can read, and never over a file
-  let root = FileManager.default.temporaryDirectory.appending(path: "tool-\(UUID())")
-  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-  defer { Installer.remove(root) }
   let seedFile = root.appending(path: "seed.txt")
-  #expect(try runTool(["generate-key", "--seed-out", seedFile.path]).0 == 0)
+  #expect(try await runTool(["generate-key", "--seed-out", seedFile.path]).0 == 0)
   let seed = try String(contentsOf: seedFile, encoding: .utf8)
     .trimmingCharacters(in: .whitespacesAndNewlines)
   #expect(Data(base64Encoded: seed)?.count == 32)
   let mode = try FileManager.default.attributesOfItem(atPath: seedFile.path)[.posixPermissions]
   #expect(mode as? Int == 0o600)
-  #expect(try runTool(["generate-key", "--seed-out", seedFile.path]).0 != 0)
+  #expect(try await runTool(["generate-key", "--seed-out", seedFile.path]).0 != 0)
   #expect(try String(contentsOf: seedFile, encoding: .utf8).hasPrefix(seed))
 
   // signing refuses a key Baby doesn't trust before touching the feed
-  let refresh = Process()
-  refresh.executableURL = tool
-  refresh.arguments = [
-    "refresh-feed", root.appending(path: "live.json").path,
-    "--out", root.appending(path: "out.json").path,
-  ]
-  let input = Pipe()
-  let errors = Pipe()
-  refresh.standardInput = input
-  refresh.standardError = errors
-  refresh.standardOutput = FileHandle.nullDevice
-  try refresh.run()
-  try input.fileHandleForWriting.write(contentsOf: Data((seed + "\n").utf8))
-  try input.fileHandleForWriting.close()
-  refresh.waitUntilExit()
-  #expect(refresh.terminationStatus != 0)
-  let refusal = String(
-    decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+  let (refreshStatus, refusal) = try await runTool(
+    [
+      "refresh-feed", root.appending(path: "live.json").path,
+      "--out", root.appending(path: "out.json").path,
+    ],
+    stdin: Data((seed + "\n").utf8))
+  #expect(refreshStatus != 0)
   #expect(refusal.contains("is not one Baby trusts"))
   #expect(!FileManager.default.fileExists(atPath: root.appending(path: "out.json").path))
 }
@@ -561,6 +529,7 @@ func waitsForAnInstallationBeforeQuitting(restart: Bool) async throws {
   await updater.check()
   try #require(updater.state == .ready(version: "1.1.0"))
   let installation = Task {
+    defer { enteredContinuation.finish() }
     if restart { return await updater.restartToUpdate(launchArguments: { ["--asleep"] }) }
     await updater.installBeforeQuit()
     return true
@@ -916,6 +885,7 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
     let verifyCalled = OSAllocatedUnfairLock(initialState: false)
     let unzipEntered = AsyncStream<Void>.makeStream()
     let allowUnzipReturn = AsyncStream<Void>.makeStream()
+    defer { allowUnzipReturn.continuation.finish() }
 
     let stageTask = Task {
       defer { unzipEntered.continuation.finish() }
@@ -957,6 +927,7 @@ func keepsRecoveryMarkerUntilUpdatedBuildLaunches(restart: Bool) async throws {
 
     let verifyEntered = AsyncStream<Void>.makeStream()
     let allowVerifyReturn = AsyncStream<Void>.makeStream()
+    defer { allowVerifyReturn.continuation.finish() }
 
     let stageTask = Task {
       defer { verifyEntered.continuation.finish() }

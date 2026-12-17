@@ -39,15 +39,36 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Read toolchain version
+        id: toolchain
+        run: |
+          xcode_ver="$(xcodebuild -version | awk '/^Xcode /{v=$2} /^Build version /{b=$3} END{print v "-" b}')"
+          swift_ver="$(swift --version | head -n 1 | shasum -a 256 | awk '{print substr($1, 1, 12)}')"
+          echo "key=${xcode_ver}-${swift_ver}" >>"${GITHUB_OUTPUT}"
+
+      - name: Cache Swift build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-swift-native-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-swift-native-${{ steps.toolchain.outputs.key }}-
+
+      - name: Restore git timestamps
+        run: scripts/restore-git-mtimes.sh
 
       - name: Test
-        run: swift test
+        run: swift test --build-system native
 
       - name: Test release tooling and website
         run: |
           python3 Tests/BuildTests/test_versions.py
           python3 Tests/BuildTests/test_signing.py
           python3 Tests/BuildTests/test_rotate_feed_key.py
+          python3 Tests/BuildTests/test_release_pipeline.py
           python3 Tests/DeploymentTests/test_deploy_site.py
           python3 Tests/DeploymentTests/test_feed_succession.py
           node --test Tests/SiteTests/*.test.mjs
@@ -57,4 +78,5 @@ jobs:
           SIGNING_IDENTITY: '-'
           VERSION: 0.0.0
           BUILD: '1'
+          SWIFT_BUILD_SYSTEM: native
         run: ./build.sh

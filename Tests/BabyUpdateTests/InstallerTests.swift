@@ -1,8 +1,57 @@
+import Darwin
 import Foundation
 import Testing
 import os
 
 @testable import BabyUpdate
+
+func runProcess(
+  _ executable: String,
+  _ arguments: [String],
+  stdinURL: URL? = nil,
+  stderrURL: URL? = nil
+) async throws -> (status: Int32, pid: Int32) {
+  let process = Process()
+  process.executableURL = URL(filePath: executable)
+  process.arguments = arguments
+  process.standardOutput = FileHandle.nullDevice
+
+  var inHandle: FileHandle?
+  if let stdinURL {
+    let handle = try FileHandle(forReadingFrom: stdinURL)
+    process.standardInput = handle
+    inHandle = handle
+  } else {
+    process.standardInput = FileHandle.nullDevice
+  }
+
+  var errHandle: FileHandle?
+  if let stderrURL {
+    try Data().write(to: stderrURL)
+    let handle = try FileHandle(forWritingTo: stderrURL)
+    process.standardError = handle
+    errHandle = handle
+  } else {
+    process.standardError = FileHandle.nullDevice
+  }
+
+  defer {
+    try? inHandle?.close()
+    try? errHandle?.close()
+  }
+
+  return try await withCheckedThrowingContinuation { continuation in
+    process.terminationHandler = { finished in
+      continuation.resume(returning: (finished.terminationStatus, finished.processIdentifier))
+    }
+    do {
+      try process.run()
+    } catch {
+      process.terminationHandler = nil
+      continuation.resume(throwing: error)
+    }
+  }
+}
 
 private func temporaryFolder() throws -> URL {
   let folder = FileManager.default.temporaryDirectory
@@ -11,12 +60,10 @@ private func temporaryFolder() throws -> URL {
   return folder
 }
 
-private func exitedPID() throws -> pid_t {
-  let process = Process()
-  process.executableURL = URL(filePath: "/usr/bin/true")
-  try process.run()
-  process.waitUntilExit()
-  return process.processIdentifier
+private func exitedPID() async throws -> pid_t {
+  let result = try await runProcess("/usr/bin/true", [])
+  #expect(result.status == 0)
+  return result.pid
 }
 
 @Test func swapsBundles() throws {
@@ -34,10 +81,10 @@ private func exitedPID() throws -> pid_t {
   #expect(try String(contentsOf: staged.appending(path: "marker"), encoding: .utf8) == "old")
 }
 
-@Test func removesOnlyAbandonedStagingFolders() throws {
+@Test func removesOnlyAbandonedStagingFolders() async throws {
   let root = try temporaryFolder()
   defer { Installer.remove(root) }
-  let dead = root.appending(path: "\(Installer.stagingPrefix)7-\(try exitedPID())-deadbeef")
+  let dead = root.appending(path: "\(Installer.stagingPrefix)7-\(try await exitedPID())-deadbeef")
   let mine = try Installer.makeStagingFolder(in: root, build: 7)
   let alive = root.appending(path: "\(Installer.stagingPrefix)7-1-cafebabe")
   let unrelated = root.appending(path: "Greendale.app")
@@ -59,35 +106,58 @@ private func exitedPID() throws -> pid_t {
   let root = try temporaryFolder()
   defer { Installer.remove(root) }
   let marker = root.appending(path: "relaunched with spaces")
-  let input = Pipe()
-  let child = Process()
-  child.executableURL = URL(filePath: "/bin/cat")
-  child.standardInput = input
-  child.standardOutput = FileHandle.nullDevice
-  try child.run()
-  defer {
-    try? input.fileHandleForWriting.close()
-    if child.isRunning { child.terminate() }
-    child.waitUntilExit()
-  }
 
-  try Installer.runAfterExit(of: child.processIdentifier, ["/usr/bin/touch", marker.path])
+  var attributes: posix_spawnattr_t?
+  posix_spawnattr_init(&attributes)
+  defer { posix_spawnattr_destroy(&attributes) }
+  var emptyMask = sigset_t()
+  sigemptyset(&emptyMask)
+  var allSignals = sigset_t()
+  sigfillset(&allSignals)
+  posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
+  posix_spawnattr_setsigmask(&attributes, &emptyMask)
+  posix_spawnattr_setsigdefault(&attributes, &allSignals)
+
+  var actions: posix_spawn_file_actions_t?
+  posix_spawn_file_actions_init(&actions)
+  defer { posix_spawn_file_actions_destroy(&actions) }
+  posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+  posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
+  posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
+
+  let args = ["/bin/sleep", "30"]
+  let argv = args.map { strdup($0) } + [nil]
+  defer { argv.forEach { free($0) } }
+  var pid: pid_t = 0
+  try #require(posix_spawn(&pid, "/bin/sleep", &actions, &attributes, argv, environ) == 0)
+
+  var reaped = false
+  func terminateAndReap() {
+    guard !reaped else { return }
+    kill(pid, SIGKILL)
+    var status: Int32 = 0
+    while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
+    reaped = true
+  }
+  defer { terminateAndReap() }
+
+  try Installer.runAfterExit(of: pid, ["/usr/bin/touch", marker.path])
   try await Task.sleep(for: .milliseconds(200))
-  #expect(child.isRunning)
+  var probeStatus: Int32 = 0
+  #expect(waitpid(pid, &probeStatus, WNOHANG) == 0)
   #expect(!FileManager.default.fileExists(atPath: marker.path))
 
-  try input.fileHandleForWriting.close()
-  child.waitUntilExit()
-  for _ in 0..<50 where !FileManager.default.fileExists(atPath: marker.path) {
-    try await Task.sleep(for: .milliseconds(100))
+  terminateAndReap()
+  for _ in 0..<250 where !FileManager.default.fileExists(atPath: marker.path) {
+    try await Task.sleep(for: .milliseconds(20))
   }
   #expect(FileManager.default.fileExists(atPath: marker.path))
 }
 
-@Test func keepsRecoveryCopiesAfterTheirOwnerExits() throws {
+@Test func keepsRecoveryCopiesAfterTheirOwnerExits() async throws {
   let root = try temporaryFolder()
   defer { Installer.remove(root) }
-  let folder = root.appending(path: "\(Installer.stagingPrefix)7-\(try exitedPID())-deadbeef")
+  let folder = root.appending(path: "\(Installer.stagingPrefix)7-\(try await exitedPID())-deadbeef")
   try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
   let app = folder.appending(path: "Baby.app")
   try Data("previous version".utf8).write(to: app)
@@ -96,7 +166,7 @@ private func exitedPID() throws -> pid_t {
   #expect(try Data(contentsOf: app) == Data("previous version".utf8))
 }
 
-@Test func removesRecoveryCopiesOnceTheInstalledBabyHasLaunched() throws {
+@Test func removesRecoveryCopiesOnceTheInstalledBabyHasLaunched() async throws {
   let root = try temporaryFolder()
   defer { Installer.remove(root) }
   let installed = root.appending(path: "Baby.app")
@@ -105,7 +175,7 @@ private func exitedPID() throws -> pid_t {
   try PropertyListSerialization.data(
     fromPropertyList: ["CFBundleVersion": "8"], format: .xml, options: 0
   ).write(to: contents.appending(path: "Info.plist"))
-  let folder = root.appending(path: "\(Installer.stagingPrefix)7-\(try exitedPID())-deadbeef")
+  let folder = root.appending(path: "\(Installer.stagingPrefix)7-\(try await exitedPID())-deadbeef")
   try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
   try Data().write(to: folder.appending(path: "recovery-required"))
 
@@ -129,15 +199,13 @@ private func exitedPID() throws -> pid_t {
   try FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
   try Data("Troy Barnes".utf8).write(to: app.appending(path: "Info.plist"))
   let zip = root.appending(path: "Baby.zip")
-  let ditto = Process()
-  ditto.executableURL = URL(filePath: "/usr/bin/ditto")
-  ditto.arguments = [
-    "-c", "-k", "--sequesterRsrc", "--keepParent", root.appending(path: "source/Baby.app").path,
-    zip.path,
-  ]
-  try ditto.run()
-  ditto.waitUntilExit()
-  #expect(ditto.terminationStatus == 0)
+  let ditto = try await runProcess(
+    "/usr/bin/ditto",
+    [
+      "-c", "-k", "--sequesterRsrc", "--keepParent",
+      root.appending(path: "source/Baby.app").path, zip.path,
+    ])
+  #expect(ditto.status == 0)
 
   let out = try Installer.makeStagingFolder(in: root, build: 1)
   try await Installer.unzip(zip, into: out)
@@ -186,19 +254,28 @@ func cleanupDoesNotChangeSymlinkTargets(nested: Bool) throws {
   defer { Installer.remove(root) }
   let leakedFile = root.appending(path: "secret")
   try Data("secret".utf8).write(to: leakedFile)
-  let fd = open(leakedFile.path, O_RDONLY)
-  #expect(fd >= 3)
+  let rawFD = open(leakedFile.path, O_RDONLY)
+  try #require(rawFD >= 3)
+  // Avoid low FDs (e.g., sh's internal saved-fd range) so concurrent tests cannot collide.
+  let fd = fcntl(rawFD, F_DUPFD, 42)
+  close(rawFD)
+  try #require(fd >= 42)
   defer { close(fd) }
   _ = fcntl(fd, F_SETFD, 0)
 
   let out = root.appending(path: "result")
   try Installer.runAfterExit(
-    of: try exitedPID(),
-    ["/bin/sh", "-c", "if (exec <&\"$1\") 2>/dev/null; then echo leaked; else echo closed; fi >\"$2\"", "probe", String(fd), out.path])
-  for _ in 0..<50 where !FileManager.default.fileExists(atPath: out.path) {
-    try await Task.sleep(for: .milliseconds(50))
+    of: try await exitedPID(),
+    [
+      "/bin/sh", "-c",
+      "if (exec <&\"$1\") 2>/dev/null; then res=leaked; else res=closed; fi; printf '%s\\n' \"$res\" >\"$2.tmp\" && /bin/mv -f \"$2.tmp\" \"$2\"",
+      "probe", String(fd), out.path,
+    ])
+  for _ in 0..<250 where !FileManager.default.fileExists(atPath: out.path) {
+    try await Task.sleep(for: .milliseconds(20))
   }
-  #expect(try String(contentsOf: out, encoding: .utf8) == "closed\n")
+  let content = try String(contentsOf: out, encoding: .utf8)
+  #expect(content == "closed\n")
 }
 
 @Test func rejectsCorruptArchives() async throws {
